@@ -54,12 +54,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.PanelAnalysisProgress
 import com.comicreader.app.ui.components.ContextualDockAction
-import com.comicreader.app.ui.components.TopSearchBar
+import com.comicreader.app.ui.components.SearchPill
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.ViewList
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import com.comicreader.app.ui.components.comicReaderDockShade
 import kotlin.math.floor
 import kotlin.math.max
@@ -89,6 +97,11 @@ fun LibraryScreen(
     var showRemoveFromContinueConfirmation by remember { mutableStateOf(false) }
     var showFinishConfirmation by remember { mutableStateOf(false) }
     var showSortSheet by rememberSaveable { mutableStateOf(false) }
+
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    var listView by rememberSaveable { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
 
     val isLibraryEditing = editMode == EDIT_LIBRARY
     val isContinueReadingEditing = editMode == EDIT_CONTINUE_READING
@@ -446,23 +459,41 @@ fun LibraryScreen(
                 .fillMaxSize()
         ) {
             if (!isEditing) {
-                TopSearchBar(
-                    title = "Library",
-                    query = state.searchQuery,
-                    onQueryChange = viewModel::onSearchQueryChanged,
-                    placeholder = "Search by title or series",
-                    trailing = {
-                        IconButton(
-                            onClick = { enterLibraryEditMode() },
-                            enabled = state.comics.isNotEmpty()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Tune,
-                                contentDescription = "Manage library"
-                            )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Library", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp),
+                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    FilledTonalIconButton(onClick = {
+                        searchExpanded = !searchExpanded
+                        if (!searchExpanded) viewModel.onSearchQueryChanged("")
+                    }) { Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
+                        contentDescription = if (searchExpanded) "Close search" else "Search library") }
+                    FilledTonalIconButton(onClick = { showSortSheet = true }) {
+                        Icon(Icons.Default.Tune, contentDescription = "Sort library")
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Library options")
+                        }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(text = { Text("Manage library") },
+                                enabled = state.comics.isNotEmpty(), onClick = {
+                                    menuExpanded = false
+                                    enterLibraryEditMode()
+                                })
                         }
                     }
-                )
+                }
+                if (searchExpanded) {
+                    SearchPill(query = state.searchQuery, onQueryChange = viewModel::onSearchQueryChanged,
+                        placeholder = "Search by title or series",
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                            .focusRequester(searchFocus))
+                    LaunchedEffect(Unit) { searchFocus.requestFocus() }
+                }
             }
 
             if (state.isImporting) {
@@ -481,23 +512,23 @@ fun LibraryScreen(
                 EmptyLibraryMessage()
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 120.dp),
+                    columns = if (listView) GridCells.Fixed(1) else GridCells.Adaptive(minSize = 108.dp),
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(ComicGridBottomCurveShape()),
+                        .clip(ComicGridBottomCurveShape(horizontalPadding = 12.dp, minimumCellWidth = 108.dp, horizontalSpacing = 10.dp, cornerRadius = 12.dp)),
                     contentPadding = PaddingValues(
-                        start = 8.dp,
+                        start = 12.dp,
                         top = 6.dp,
-                        end = 8.dp,
+                        end = 12.dp,
                         bottom = 112.dp
                     ),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (state.currentlyReading.isNotEmpty()) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             SectionHeader(
-                                title = "Continue reading",
+                                title = "Continue Reading",
                                 count = if (state.searchQuery.isBlank()) {
                                     state.totalReadingCount
                                 } else {
@@ -528,15 +559,23 @@ fun LibraryScreen(
                     }
 
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        SectionHeader(
-                            title = "All comics",
-                            count = if (state.searchQuery.isBlank()) {
-                                state.totalLibraryCount
-                            } else {
-                                state.comics.size
-                            },
-                            topPadding = if (state.currentlyReading.isNotEmpty()) 20.dp else 10.dp
-                        )
+                        Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("All Comics", style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold)
+                                Text("${if (state.searchQuery.isBlank()) state.totalLibraryCount else state.comics.size} comics",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            OutlinedButton(onClick = { showSortSheet = true }) {
+                                Text(sortOption.label, maxLines = 1)
+                            }
+                            IconButton(onClick = { listView = !listView }) {
+                                Icon(if (listView) Icons.Default.GridView else Icons.Default.ViewList,
+                                    contentDescription = if (listView) "Grid view" else "List view")
+                            }
+                        }
                     }
 
                     if (state.comics.isEmpty()) {
@@ -559,6 +598,7 @@ fun LibraryScreen(
                         gridItems(state.comics, key = { it.id }) { comic ->
                             ComicGridItem(
                                 comic = comic,
+                                listView = listView,
                                 panelProgress = state.panelProgress[comic.id]
                                     ?: PanelAnalysisProgress(comicId = comic.id),
                                 isEditing = isLibraryEditing,
@@ -610,7 +650,7 @@ private fun SectionHeader(
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold
         )
 
@@ -683,11 +723,11 @@ private fun ContinueReadingCard(
     val pagesLeft = (comic.pageCount - currentPage).coerceAtLeast(0)
     val cardShape = RoundedCornerShape(18.dp)
     val coverShape = RoundedCornerShape(12.dp)
-    val dockShade = comicReaderDockShade()
+    val dockShade = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
 
     Card(
         modifier = modifier
-            .height(132.dp)
+            .heightIn(min = 144.dp)
             .combinedClickable(
                 enabled = enabled,
                 onClick = {
@@ -709,17 +749,18 @@ private fun ContinueReadingCard(
         shape = cardShape,
         colors = CardDefaults.cardColors(
             containerColor = dockShade
-        )
+        ),
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(10.dp),
+                .fillMaxWidth()
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
+                    .width(76.dp)
                     .aspectRatio(2f / 3f)
             ) {
                 AsyncImage(
@@ -740,13 +781,6 @@ private fun ContinueReadingCard(
                             .align(Alignment.TopStart)
                             .padding(0.dp)
                     )
-                } else {
-                    ReadingProgressBadge(
-                        progress = progress,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                    )
                 }
             }
 
@@ -754,19 +788,21 @@ private fun ContinueReadingCard(
 
             Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
+                    .weight(1f),
                 verticalArrangement = Arrangement.Center
             ) {
                 Text(
-                    text = comic.title,
+                    text = comic.libraryDisplayTitle(),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Spacer(Modifier.height(14.dp))
+                Text("${comic.pageCount} pages · ${(progress * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
 
                 LinearProgressIndicator(
                     progress = { progress },
@@ -789,6 +825,15 @@ private fun ContinueReadingCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (!isEditing) {
+                    FilledTonalButton(onClick = onClick, enabled = enabled,
+                        modifier = Modifier.align(Alignment.End),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Resume")
+                    }
+                }
             }
         }
     }
@@ -857,6 +902,12 @@ private fun ReadingProgressBadge(
         }
     }
 }
+
+// Display-only cleanup of common release tags; the stored title stays intact.
+private fun Comic.libraryDisplayTitle(): String = title
+    .replace(Regex("""\s*\(Digital\).*${'$'}""", RegexOption.IGNORE_CASE), "")
+    .trim()
+    .ifBlank { title }
 
 private fun Comic.readingProgress(): Float {
     if (pageCount <= 0) return 0f
@@ -1042,6 +1093,7 @@ private fun EmptyLibraryMessage() {
 private fun ComicGridItem(
     comic: Comic,
     panelProgress: PanelAnalysisProgress,
+    listView: Boolean = false,
     isEditing: Boolean,
     isSelected: Boolean,
     enabled: Boolean = true,
@@ -1050,6 +1102,28 @@ private fun ComicGridItem(
     onLongPress: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
+    if (listView) {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(comicReaderDockShade()).combinedClickable(enabled = enabled,
+                onClick = { if (isEditing) onToggleSelection() else onClick() }, onLongClick = onLongPress)
+            .padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            AsyncImage(model = comic.coverPagePath, contentDescription = comic.title,
+                contentScale = ContentScale.Crop, modifier = Modifier.width(56.dp).aspectRatio(2f / 3f)
+                    .clip(RoundedCornerShape(6.dp)))
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text(comic.title, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall)
+                Text(if (comic.isFinished) "Finished" else "${comic.pageCount} pages",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            if (isEditing) Checkbox(checked = isSelected, onCheckedChange = { onToggleSelection() })
+            else IconButton(onClick = onToggleFavorite, enabled = enabled) {
+                Icon(if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    contentDescription = "Toggle favorite", tint = MaterialTheme.colorScheme.primary)
+            }
+        }
+        return
+    }
     val finishedColorFilter =
         remember(comic.isFinished) {
             if (comic.isFinished) {
@@ -1081,7 +1155,8 @@ private fun ComicGridItem(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(2f / 3f)
-                    .clip(MaterialTheme.shapes.medium)
+                    .clip(RoundedCornerShape(12.dp))
+                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                     .then(
                         if (isSelected) Modifier.border(
                             3.dp,
@@ -1116,12 +1191,13 @@ private fun ComicGridItem(
                 IconButton(
                     onClick = onToggleFavorite,
                     enabled = enabled,
-                    modifier = Modifier.align(Alignment.TopEnd)
+                    modifier = Modifier.align(Alignment.TopEnd).padding(2.dp)
                 ) {
                     Icon(
                         imageVector = if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                        contentDescription = "Favorite",
-                        tint = MaterialTheme.colorScheme.primary
+                        contentDescription = if (comic.isFavorite) "Remove favorite" else "Add favorite",
+                        modifier = Modifier.size(30.dp).background(Color.Black.copy(alpha = 0.76f), CircleShape).padding(6.dp),
+                        tint = if (comic.isFavorite) MaterialTheme.colorScheme.primary else Color.White
                     )
                 }
             }
