@@ -7,6 +7,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
@@ -40,6 +41,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Outline
@@ -681,7 +683,7 @@ private fun ContinueReadingRow(
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(start = 4.dp, end = if (comics.size > 1) 28.dp else 4.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp),
                 pageSpacing = 10.dp,
                 key = { comics[it].id }
             ) { page ->
@@ -734,7 +736,17 @@ private fun ContinueReadingCard(
     }
     val cardShape = RoundedCornerShape(18.dp)
     val coverShape = RoundedCornerShape(12.dp)
-    val dockShade = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    // Match the navigation dock's glass tint without sampling the scrolling grid.
+    val colors = MaterialTheme.colorScheme
+    val dockShade = if (isSystemInDarkTheme()) {
+        Color.White.copy(alpha = 0.025f).compositeOver(
+            colors.surface.copy(alpha = 0.42f).compositeOver(
+                colors.surface.copy(alpha = 0.74f)
+            )
+        )
+    } else {
+        colors.surfaceVariant.copy(alpha = 0.94f)
+    }
 
     Card(
         modifier = modifier
