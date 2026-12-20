@@ -27,7 +27,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.RemoveCircleOutline
-import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -422,12 +422,6 @@ fun LibraryScreen(
                                 )
                             }
                         } else {
-                            TextButton(
-                                onClick = { showSortSheet = true }
-                            ) {
-                                Text("Sort")
-                            }
-
                             IconButton(
                                 onClick = {
                                     selectedLibraryComics.singleOrNull()?.let {
@@ -471,9 +465,6 @@ fun LibraryScreen(
                         if (!searchExpanded) viewModel.onSearchQueryChanged("")
                     }) { Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
                         contentDescription = if (searchExpanded) "Close search" else "Search library") }
-                    FilledTonalIconButton(onClick = { showSortSheet = true }) {
-                        Icon(Icons.Default.Tune, contentDescription = "Sort library")
-                    }
                     Box {
                         IconButton(onClick = { menuExpanded = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "Library options")
@@ -569,7 +560,13 @@ fun LibraryScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             OutlinedButton(onClick = { showSortSheet = true }) {
-                                Text(sortOption.label, maxLines = 1)
+                                Text(sortOption.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Sort comics",
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                             IconButton(onClick = { listView = !listView }) {
                                 Icon(if (listView) Icons.Default.GridView else Icons.Default.ViewList,
