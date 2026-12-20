@@ -11,8 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items as lazyItems
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -661,6 +661,7 @@ private fun SectionHeader(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ContinueReadingRow(
     comics: List<Comic>,
@@ -671,29 +672,43 @@ private fun ContinueReadingRow(
     onToggleSelection: (Long) -> Unit,
     onLongPress: (Long) -> Unit
 ) {
-    BoxWithConstraints(
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        // Make every Continue Reading card consume the whole visible section width.
-        // The 8.dp subtraction matches the 4.dp content padding on both sides.
-        val cardWidth = (maxWidth - 8.dp).coerceAtLeast(0.dp)
-
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            lazyItems(comics, key = { it.id }) { comic ->
+    if (comics.isEmpty()) return
+    val comicIds = comics.map { it.id }
+    // Reset to the most recently opened comic when the ordered list changes.
+    key(comicIds) {
+        val pagerState = rememberPagerState(pageCount = { comics.size })
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(start = 4.dp, end = if (comics.size > 1) 28.dp else 4.dp),
+                pageSpacing = 10.dp,
+                key = { comics[it].id }
+            ) { page ->
+                val comic = comics[page]
                 ContinueReadingCard(
                     comic = comic,
                     isEditing = isEditing,
                     isSelected = comic.id in selectedIds,
                     enabled = enabled,
-                    modifier = Modifier.width(cardWidth),
+                    modifier = Modifier.fillMaxWidth(),
                     onClick = { onComicClick(comic) },
                     onToggleSelection = { onToggleSelection(comic.id) },
                     onLongPress = { onLongPress(comic.id) }
                 )
+            }
+            if (comics.size > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${pagerState.currentPage + 1} / ${comics.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }
@@ -717,7 +732,6 @@ private fun ContinueReadingCard(
     } else {
         0
     }
-    val pagesLeft = (comic.pageCount - currentPage).coerceAtLeast(0)
     val cardShape = RoundedCornerShape(18.dp)
     val coverShape = RoundedCornerShape(12.dp)
     val dockShade = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
@@ -796,9 +810,6 @@ private fun ContinueReadingCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Text("${comic.pageCount} pages · ${(progress * 100).roundToInt()}%",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
 
                 LinearProgressIndicator(
@@ -814,8 +825,7 @@ private fun ContinueReadingCard(
                 Text(
                     text = when {
                         comic.pageCount <= 0 -> "Reading progress unavailable"
-                        pagesLeft == 1 -> "Page $currentPage of ${comic.pageCount} · 1 page left"
-                        else -> "Page $currentPage of ${comic.pageCount} · $pagesLeft pages left"
+                        else -> "Page $currentPage of ${comic.pageCount} · ${(progress * 100).roundToInt()}%"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
