@@ -2988,6 +2988,8 @@ private fun ZoomablePage(
         // Capture the BoxWithConstraints values before entering the nested BoxScope.
         val readerWidth = maxWidth
         val readerHeight = maxHeight
+        val viewportWidthPx = constraints.maxWidth
+        val viewportHeightPx = constraints.maxHeight
 
         val gestureModifier = if (bubbleZoomEnabled) {
             Modifier.pointerInput(page.ref.index, activeBubble?.pageIndex, activeBubble?.order) {
@@ -3099,6 +3101,21 @@ private fun ZoomablePage(
                             displayedOffset.y
                     }
             )
+
+            // Keep Coil's normal page bitmap as the always-visible fallback.
+            // Zoom detail is a separate viewport overlay; it never changes the
+            // base request, page-loading recovery, or the zoom transform.
+            if (!bubbleZoomEnabled && pageImageReady) {
+                AdaptiveZoomDetail(
+                    pageIndex = page.ref.index,
+                    loadedPath = loadedPath,
+                    viewportWidth = viewportWidthPx,
+                    viewportHeight = viewportHeightPx,
+                    zoomScale = { scale },
+                    panOffset = { offset },
+                    modifier = Modifier.matchParentSize()
+                )
+            }
 
             if (bubbleZoomEnabled &&
                 pageImageReady &&
