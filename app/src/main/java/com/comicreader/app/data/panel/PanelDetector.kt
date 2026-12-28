@@ -20,11 +20,11 @@ private const val MINIMUM_PANEL_SIZE = 0.02f
 class PanelDetector @Inject constructor(
     @ApplicationContext context: Context
 ) {
-    private val detector: DeepPanel
-
-    init {
+    // V3.19.2: do not load the model while Hilt constructs a ViewModel.
+    // First accessed from detect() on Dispatchers.Default.
+    private val detector: DeepPanel by lazy {
         DeepPanel.initialize(context.applicationContext)
-        detector = DeepPanel()
+        DeepPanel()
     }
 
     suspend fun detect(
@@ -36,8 +36,9 @@ class PanelDetector @Inject constructor(
             ?: error("Couldn't decode this page for panel detection")
 
         try {
-            val detected = synchronized(detector) {
-                detector.extractPanelsInfo(bitmap).panels.panelsInfo
+            val activeDetector = detector
+            val detected = synchronized(activeDetector) {
+                activeDetector.extractPanelsInfo(bitmap).panels.panelsInfo
             }
 
             detected

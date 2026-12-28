@@ -63,6 +63,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import com.comicreader.app.ui.navigation.LocalReaderOpeningHandoff
+import com.comicreader.app.ui.navigation.LocalOpeningPageTarget
+import com.comicreader.app.ui.navigation.OpeningPageTarget
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -89,6 +94,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImageContent
 import coil.imageLoader
 import coil.request.ImageRequest
@@ -96,7 +102,7 @@ import com.comicreader.app.domain.model.Panel
 import com.comicreader.app.domain.model.Bubble
 import com.comicreader.app.ui.reader.pagecurl.OpenGlPageCurlReader
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -119,9 +125,11 @@ import androidx.compose.material.icons.filled.AutoStories
 @Composable
 fun ReaderScreen(
     onBack: () -> Unit,
-    viewModel: ReaderViewModel = hiltViewModel()
+    viewModel: ReaderViewModel = hiltViewModel(),
+    openingCover: String? = null
 ) {
     val state by viewModel.uiState.collectAsState()
+    val openingHandoff = LocalReaderOpeningHandoff.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var controlsVisible by rememberSaveable { mutableStateOf(false) }
@@ -306,11 +314,19 @@ fun ReaderScreen(
     }
 
     if (state.isLoading) {
-        LoadingReader()
+        LoadingReader(openingCover)
         return
     }
 
     if (state.errorMessage != null || state.pages.isEmpty()) {
+        LaunchedEffect(openingHandoff) {
+            // Reveal the real error/relink UI instead of trapping the user.
+            if (openingHandoff != null) {
+                withFrameNanos { }
+                withFrameNanos { }
+                openingHandoff.complete("reader_error")
+            }
+        }
         Box(
             Modifier.fillMaxSize().background(Color.Black).padding(24.dp),
             contentAlignment = Alignment.Center
@@ -496,6 +512,10 @@ fun ReaderScreen(
                 false
         },
         liveReader = {
+            val openingTarget = remember(openingHandoff, state.currentPage) {
+                openingHandoff?.let { OpeningPageTarget(it, state.currentPage) }
+            }
+            CompositionLocalProvider(LocalOpeningPageTarget provides openingTarget) {
             when (
                 state.readingMode
             ) {
@@ -573,7 +593,7 @@ fun ReaderScreen(
                     )
                 }
             }
-
+            }
         },
         overlayContent = {
             /*
@@ -875,7 +895,11 @@ private fun PanelEditorScreen(
                 isLoading || pagePath == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 else -> {
                     val loadedPath = requireNotNull(pagePath)
-                    val pageAspect = remember(loadedPath) { imageAspectRatio(loadedPath) }
+                    val pageAspect = rememberPageAspectRatio(loadedPath)
+                    if (pageAspect == null) {
+                        CircularProgressIndicator(Modifier.align(Alignment.Center))
+                        return@BoxWithConstraints
+                    }
                     val availableAspect = with(LocalDensity.current) {
                         maxWidth.toPx() / maxHeight.toPx().coerceAtLeast(1f)
                     }
@@ -1080,43 +1104,33 @@ private fun ResizeHandle(
     )
 }
 
-private val pageAspectRatioCache =
-    ConcurrentHashMap<String, Float>()
+// Cache metadata only, never decoded bitmaps. LruCache is thread-safe.
+private val pageAspectRatioCache = LruCache<String, Float>(512)
 
 internal fun imageAspectRatio(path: String): Float {
-    pageAspectRatioCache[path]
-        ?.let {
-            return it
+    pageAspectRatioCache.get(path)?.let { return it }
+
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, options)
+
+    if (options.outWidth <= 0 || options.outHeight <= 0) {
+        // Preserve the existing fallback, but do not cache failed reads.
+        return 2f / 3f
+    }
+    val ratio = options.outWidth.toFloat() / options.outHeight.toFloat()
+    pageAspectRatioCache.put(path, ratio)
+    return ratio
+}
+
+@Composable
+private fun rememberPageAspectRatio(path: String): Float? = key(path) {
+    val cached = remember(path) { pageAspectRatioCache.get(path) }
+    val ratio by produceState<Float?>(initialValue = cached, key1 = path) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) { imageAspectRatio(path) }
         }
-
-    val options =
-        BitmapFactory.Options().apply {
-            inJustDecodeBounds =
-                true
-        }
-
-    BitmapFactory.decodeFile(
-        path,
-        options
-    )
-
-    val decodedRatio =
-        if (
-            options.outWidth > 0 &&
-            options.outHeight > 0
-        ) {
-            options.outWidth.toFloat() /
-                    options.outHeight.toFloat()
-        } else {
-            2f / 3f
-        }
-
-    return pageAspectRatioCache
-        .putIfAbsent(
-            path,
-            decodedRatio
-        )
-        ?: decodedRatio
+    }
+    ratio
 }
 
 
@@ -2276,9 +2290,14 @@ private fun ScrubberLivePagePreview(
 }
 
 @Composable
-private fun LoadingReader() {
+private fun LoadingReader(openingCover: String? = null) {
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator()
+        if (openingCover != null) {
+            AsyncImage(model = openingCover, contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxWidth(.55f).fillMaxHeight(.55f))
+            CircularProgressIndicator(modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 40.dp).size(24.dp), strokeWidth = 2.dp)
+        } else CircularProgressIndicator()
     }
 }
 
@@ -2903,6 +2922,12 @@ private fun ZoomablePage(
     onTapRight: () -> Unit,
     onToggleControls: () -> Unit
 ) {
+    val openingTarget = LocalOpeningPageTarget.current?.takeIf { it.index == page.ref.index }
+    val onOpeningPageDrawn: (() -> Unit)? = remember(openingTarget) {
+        openingTarget?.let { target ->
+            { target.handoff.complete("compose_page_drawn") }
+        }
+    }
     LaunchedEffect(page.ref.index) { onPageNeeded() }
     val currentOnTapLeft by rememberUpdatedState(onTapLeft)
     val currentOnTapRight by rememberUpdatedState(onTapRight)
@@ -2912,6 +2937,13 @@ private fun ZoomablePage(
 
     if (page.localPath == null) {
         if (page.errorMessage != null) {
+            LaunchedEffect(openingTarget) {
+                if (openingTarget != null) {
+                    withFrameNanos { }
+                    withFrameNanos { }
+                    openingTarget.handoff.complete("page_error")
+                }
+            }
             PageError(page.errorMessage, onPageNeeded)
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2934,7 +2966,11 @@ private fun ZoomablePage(
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val loadedPath = requireNotNull(page.localPath)
         var pageImageReady by remember(loadedPath) { mutableStateOf(false) }
-        val pageAspect = remember(loadedPath) { imageAspectRatio(loadedPath) }
+        val pageAspect = rememberPageAspectRatio(loadedPath)
+        if (pageAspect == null) {
+            CircularProgressIndicator(Modifier.align(Alignment.Center))
+            return@BoxWithConstraints
+        }
         val availableAspect = with(LocalDensity.current) {
             maxWidth.toPx() / maxHeight.toPx().coerceAtLeast(1f)
         }
@@ -3035,6 +3071,7 @@ private fun ZoomablePage(
                 onImageReadyChanged = {
                     pageImageReady = it
                 },
+                onImageDrawn = onOpeningPageDrawn,
                 errorTextColor =
                     Color.White,
                 modifier = Modifier
@@ -3402,7 +3439,8 @@ internal fun ReliableLocalPageImage(
     onPageNeeded: () -> Unit,
     modifier: Modifier = Modifier,
     errorTextColor: Color = Color.White,
-    onImageReadyChanged: (Boolean) -> Unit = {}
+    onImageReadyChanged: (Boolean) -> Unit = {},
+    onImageDrawn: (() -> Unit)? = null
 ) {
     val context =
         LocalContext.current
@@ -3661,7 +3699,26 @@ internal fun ReliableLocalPageImage(
                     )
                 }
 
-                SubcomposeAsyncImageContent()
+                // Only the live opening page gets this one-shot draw observer.
+                // Image success alone is not sufficient: wait for drawContent().
+                if (onImageDrawn == null) {
+                    SubcomposeAsyncImageContent()
+                } else {
+                    val view = LocalView.current
+                    val reported = remember(onImageDrawn) { AtomicBoolean(false) }
+                    SubcomposeAsyncImageContent(
+                        modifier = Modifier.drawWithContent {
+                            drawContent()
+                            if (size.width > 0f && size.height > 0f &&
+                                reported.compareAndSet(false, true)
+                            ) {
+                                view.postOnAnimation {
+                                    if (view.isAttachedToWindow) onImageDrawn()
+                                }
+                            }
+                        }
+                    )
+                }
             },
             modifier =
                 modifier

@@ -1,6 +1,9 @@
 package com.comicreader.app.ui.library
 
 import android.content.Context
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
@@ -10,7 +13,11 @@ import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.PanelAnalysisProgress
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,10 +26,40 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+
+// Both diagnostic builds retain the V3.7 grid and record identical milestones.
+internal const val STARTUP_OPTIMIZED = true
+
+internal object LibraryStartupMetrics {
+    private val mode = if (STARTUP_OPTIMIZED) "optimized" else "baseline"
+    private val seen = ConcurrentHashMap.newKeySet<String>()
+    private val coverRecorded = AtomicBoolean(false)
+    private val coverReadySignal = CompletableDeferred<Unit>()
+    val firstCoverReady: Deferred<Unit> get() = coverReadySignal
+
+    fun mark(event: String, details: String = "") {
+        if (seen.add(event)) {
+            val elapsed = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+            Log.i("AnagnoStartup", "version=3.8 mode=$mode event=$event elapsed_ms=$elapsed $details")
+        }
+    }
+
+    fun coverReady() {
+        if (coverRecorded.compareAndSet(false, true)) {
+            mark("first_cover_ready")
+            coverReadySignal.complete(Unit)
+        }
+    }
+}
 
 enum class LibrarySortOption(val label: String) {
     DATE_ADDED("Date added"),
@@ -43,7 +80,8 @@ data class LibraryUiState(
     val importProgress: Float? = null,
     val searchQuery: String = "",
     val panelProgress: Map<Long, PanelAnalysisProgress> = emptyMap(),
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val hasLoadedLibrary: Boolean = false
 )
 
 private data class LibraryContent(
@@ -74,8 +112,22 @@ class LibraryViewModel @Inject constructor(
 
     private val fileSizes = MutableStateFlow<Map<Long, Long>>(emptyMap())
 
+    // Reuse each Room observation for the content list, counters and size scan.
+    // No fabricated initial empty library is emitted by these shared flows.
+    private val allLibrary = repository.observeLibrary().shareIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(stopTimeoutMillis = 5000, replayExpirationMillis = 0),
+        replay = 1
+    )
+
+    private val allReading = repository.observeCurrentlyReading().shareIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(stopTimeoutMillis = 5000, replayExpirationMillis = 0),
+        replay = 1
+    )
+
     private val unsortedComicsFlow = searchQuery.flatMapLatest { query ->
-        if (query.isBlank()) repository.observeLibrary() else repository.search(query)
+        if (query.isBlank()) allLibrary else repository.search(query)
     }
 
     private val comicsFlow = combine(
@@ -88,7 +140,7 @@ class LibraryViewModel @Inject constructor(
     }
 
     private val currentlyReadingFlow = combine(
-        repository.observeCurrentlyReading(),
+        allReading,
         searchQuery
     ) { comics, query ->
         val cleanQuery = query.trim()
@@ -106,9 +158,11 @@ class LibraryViewModel @Inject constructor(
     private val libraryContent = combine(
         comicsFlow,
         currentlyReadingFlow,
-        repository.observeLibrary(),
-        repository.observeCurrentlyReading(),
-        repository.observePanelProgress()
+        allLibrary,
+        allReading,
+        // Optional panel metadata must not gate the first real library result.
+        // Subsequent database progress updates still flow into the same state.
+        repository.observePanelProgress().onStart { emit(emptyList<PanelAnalysisProgress>()) }
     ) { comics, currentlyReading, fullLibrary, fullReading, progress ->
         LibraryContent(
             comics = comics,
@@ -135,8 +189,11 @@ class LibraryViewModel @Inject constructor(
             importProgress = progress,
             searchQuery = query,
             panelProgress = content.panelProgress,
-            errorMessage = error
+            errorMessage = error,
+            hasLoadedLibrary = true
         )
+    }.onEach { state ->
+        LibraryStartupMetrics.mark("data_ready", "comics=${state.totalLibraryCount} reading=${state.totalReadingCount}")
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
@@ -144,30 +201,40 @@ class LibraryViewModel @Inject constructor(
     )
 
     init {
+        LibraryStartupMetrics.mark("view_model_created")
         viewModelScope.launch {
-            repository.resumeLastOpenedPanelDetection()
-            repository.resumeLastOpenedBubbleDetection()
-        }
-
-        viewModelScope.launch {
-            repository.observeLibrary().collectLatest { comics ->
-                val validIds = comics.map(Comic::id).toSet()
-                val existing = fileSizes.value.filterKeys { it in validIds }
-                val missing = comics.filterNot { existing.containsKey(it.id) }
-
-                val loaded = if (missing.isEmpty()) {
-                    emptyMap()
-                } else {
-                    withContext(Dispatchers.IO) {
-                        missing.associate { comic ->
-                            comic.id to resolveFileSize(comic.uri)
+            // SAF provider lookups are only required for File size sorting.
+            // Cancel pending scans when switching away; retain the prior cache.
+            _sortOption.collectLatest { option ->
+                if (option == LibrarySortOption.FILE_SIZE) {
+                    allLibrary.collectLatest { comics ->
+                        val validIds = comics.map(Comic::id).toSet()
+                        val existing = fileSizes.value.filterKeys { it in validIds }
+                        val missing = comics.filterNot { existing.containsKey(it.id) }
+                        val loaded = if (missing.isEmpty()) {
+                            emptyMap()
+                        } else {
+                            LibraryStartupMetrics.mark("file_sizes_start", "count=${missing.size}")
+                            withContext(Dispatchers.IO) {
+                                val sizes = mutableMapOf<Long, Long>()
+                                for (comic in missing) {
+                                    currentCoroutineContext().ensureActive()
+                                    sizes[comic.id] = resolveFileSize(comic.uri)
+                                }
+                                sizes
+                            }.also {
+                                LibraryStartupMetrics.mark("file_sizes_end", "count=${it.size}")
+                            }
                         }
+                        fileSizes.value = existing + loaded
                     }
                 }
-
-                fileSizes.value = existing + loaded
             }
         }
+    }
+
+    fun startStartupIndexResume(deferred: Boolean) {
+        repository.startStartupIndexResume(deferred, LibraryStartupMetrics.firstCoverReady)
     }
 
     fun onSearchQueryChanged(query: String) {

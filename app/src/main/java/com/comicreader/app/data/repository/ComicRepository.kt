@@ -1,8 +1,11 @@
 package com.comicreader.app.data.repository
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import com.comicreader.app.data.bubble.BubbleDetectionContract
 import com.comicreader.app.data.bubble.BubbleDetectionScheduler
@@ -11,6 +14,7 @@ import com.comicreader.app.data.bubble.BubblePageStatus
 import com.comicreader.app.data.cbz.CbzExtractor
 import com.comicreader.app.data.comic.ComicContentManager
 import com.comicreader.app.data.comic.ComicPageRef
+import com.comicreader.app.data.inference.IdleModelResource
 import com.comicreader.app.data.local.dao.BookmarkDao
 import com.comicreader.app.data.local.dao.BubbleDao
 import com.comicreader.app.data.local.dao.ComicDao
@@ -28,7 +32,13 @@ import com.comicreader.app.domain.model.Panel
 import com.comicreader.app.domain.model.PanelAnalysisProgress
 import com.comicreader.app.domain.model.PanelPageStatus
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -38,8 +48,12 @@ import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
+
+// Not a detection error: the worker must enqueue a delayed continuation.
+internal class BackgroundAnalysisDeferred(val delaySeconds: Long) : Exception("Background indexing paused for memory pressure")
 
 @Singleton
 class ComicRepository @Inject constructor(
@@ -53,7 +67,104 @@ class ComicRepository @Inject constructor(
 
     private val content = ComicContentManager(context, extractor)
     private val bubbleDetectionLocks = ConcurrentHashMap<String, Mutex>()
+    // Startup maintenance belongs to this singleton, not a library tab.
+    // It must survive navigation, and run at most once in the app process.
+    private val startupIndexScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val startupIndexRequested = AtomicBoolean(false)
+    private val panelScheduleMutex = Mutex()
+    private val bubbleScheduleMutex = Mutex()
+    // Accessed only under the respective scheduling lock. A successful
+    // reader activation supersedes any still-pending startup resumption.
+    private var panelActivatedByReader = false
+    private var bubbleActivatedByReader = false
     private val backgroundAnalysisMutex = Mutex()
+    // Accessed only under backgroundAnalysisMutex; shared by both indexers.
+    private var nextBackgroundAnalysisAtMs = 0L
+    private var backgroundMemoryPauseUntilMs = 0L
+
+    // Only automatic indexing participates. Foreground on-demand inference
+    // does not wait for an entire background batch to finish.
+    private val backgroundModelBatchMutex = Mutex()
+    private val constrainedBackgroundModelDevice: Boolean by lazy {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (manager == null) {
+            false
+        } else {
+            val info = ActivityManager.MemoryInfo()
+            manager.getMemoryInfo(info)
+            info.totalMem in 1L..(4096L * 1024L * 1024L)
+        }
+    }
+
+    private suspend fun <T> withBackgroundModelBatch(
+        modelName: String,
+        block: suspend () -> T
+    ): T {
+        // Preserve V3.18 per-page scheduling on higher-memory devices.
+        if (!constrainedBackgroundModelDevice) return block()
+
+        return backgroundModelBatchMutex.withLock {
+            // Always acquire the batch lock before the existing page lock.
+            // Existing pacedBackgroundAnalysis still checks memory before
+            // every page and releases the page lock after each analysis.
+            backgroundAnalysisMutex.withLock {
+                requireBackgroundMemoryBudget()
+                val released = IdleModelResource.trimIdleModels(keepName = modelName)
+                Log.i(
+                    "AnagnoIndexMemory",
+                    "event=batch_start model=$modelName released_models=$released"
+                )
+            }
+            block()
+        }
+    }
+
+    // Only accessed under backgroundAnalysisMutex. The detector algorithms,
+    // saved page statuses and interactive detection paths are unchanged.
+    private fun requireBackgroundMemoryBudget() {
+        val now = SystemClock.elapsedRealtime()
+        val cooldown = backgroundMemoryPauseUntilMs - now
+        if (cooldown > 0L) {
+            throw BackgroundAnalysisDeferred((cooldown + 999L) / 1000L)
+        }
+
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        val mib = 1024L * 1024L
+        // Conservative experimental floor for devices with <= 4 GiB usable RAM.
+        // On larger devices use Android's own memory-pressure indication.
+        val constrained = info.totalMem in 1L..(4096L * mib)
+        val floor = if (constrained) maxOf(info.threshold, 768L * mib) else info.threshold
+        if (!info.lowMemory && info.availMem >= floor) return
+
+        // Both indexers share this cooldown. Let idle models go now instead of
+        // repeatedly resetting their 60s timers. Active leases are never closed.
+        backgroundMemoryPauseUntilMs = now + 60_000L
+        val released = IdleModelResource.trimIdleModels()
+        Log.i(
+            "AnagnoIndexMemory",
+            "event=deferred available_mib=${info.availMem / mib} " +
+                    "floor_mib=${floor / mib} os_low=${info.lowMemory} " +
+                    "released_models=$released retry_s=60"
+        )
+        throw BackgroundAnalysisDeferred(60L)
+    }
+
+    private suspend fun <T> pacedBackgroundAnalysis(block: suspend () -> T): T =
+        backgroundAnalysisMutex.withLock {
+            val remaining = nextBackgroundAnalysisAtMs - SystemClock.elapsedRealtime()
+            if (remaining > 0L) delay(remaining)
+            // Throw outside the per-page error handlers and before a page is
+            // marked PROCESSING. A pressure pause is not a failed page.
+            requireBackgroundMemoryBudget()
+            try {
+                block()
+            } finally {
+                nextBackgroundAnalysisAtMs = SystemClock.elapsedRealtime() + 150L
+            }
+        }
 
     fun observeLibrary(): Flow<List<Comic>> =
         comicDao.observeAll().map { list -> list.map { it.toDomain() } }
@@ -447,47 +558,106 @@ class ComicRepository @Inject constructor(
     fun observeReviewPages(comicId: Long): Flow<List<Int>> =
         panelDao.observeReviewPages(comicId)
 
+    /**
+     * Compare immediate scheduler maintenance with a bounded cover-first gate.
+     * Does not stop, pause or alter WorkManager workers that already exist.
+     * Timeout covers both awaiting the first cover and the short settling delay.
+     */
+    fun startStartupIndexResume(deferred: Boolean, firstCoverReady: Deferred<Unit>) {
+        if (!startupIndexRequested.compareAndSet(false, true)) return
+        val mode = if (deferred) "optimized" else "baseline"
+        fun log(event: String, details: String = "") {
+            val elapsed = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+            Log.i("AnagnoIndexDiag", "version=3.10 mode=$mode event=$event elapsed_ms=$elapsed $details")
+        }
+        log("requested")
+        startupIndexScope.launch {
+            val reason = if (!deferred) {
+                "immediate"
+            } else {
+                val ready = withTimeoutOrNull(1_000L) {
+                    firstCoverReady.await()
+                    delay(150L)
+                    true
+                } ?: false
+                if (ready) "cover_settled" else "timeout"
+            }
+            log("index_resume_start", "reason=$reason")
+            try {
+                val scheduled = resumeLastOpenedPanelDetection()
+                log("panel_resume", "result=${if (scheduled) "scheduled" else "reader_already_activated"}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                log("panel_resume", "result=error type=${error.javaClass.simpleName}")
+            }
+            try {
+                val scheduled = resumeLastOpenedBubbleDetection()
+                log("bubble_resume", "result=${if (scheduled) "scheduled" else "reader_already_activated"}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                log("bubble_resume", "result=error type=${error.javaClass.simpleName}")
+            }
+            log("index_resume_end")
+        }
+    }
+
     /** Makes this the only comic being analyzed and records it as last opened. */
     suspend fun activatePanelDetection(comicId: Long) = withContext(Dispatchers.IO) {
-        val comics = comicDao.getAll()
-        val active = comics.firstOrNull { it.id == comicId } ?: return@withContext
-        comicDao.updateProgress(comicId, active.lastReadPage)
-        comics.forEach { comic ->
-            if (comic.id == comicId) PanelDetectionScheduler.enqueue(context, comic.id)
-            else PanelDetectionScheduler.cancel(context, comic.id)
+        panelScheduleMutex.withLock {
+            val comics = comicDao.getAll()
+            val active = comics.firstOrNull { it.id == comicId } ?: return@withLock
+            comicDao.updateProgress(comicId, active.lastReadPage)
+            comics.forEach { comic ->
+                if (comic.id == comicId) PanelDetectionScheduler.enqueue(context, comic.id)
+                else PanelDetectionScheduler.cancel(context, comic.id)
+            }
+            panelActivatedByReader = true
         }
     }
 
     /** On app start, resumes only the most recently opened comic and cancels the rest. */
-    suspend fun resumeLastOpenedPanelDetection() = withContext(Dispatchers.IO) {
-        val comics = comicDao.getAll()
-        val lastOpened = comics
-            .filter { it.dateLastOpened != null }
-            .maxByOrNull { it.dateLastOpened ?: Long.MIN_VALUE }
-        comics.forEach { comic ->
-            if (comic.id == lastOpened?.id) PanelDetectionScheduler.enqueue(context, comic.id)
-            else PanelDetectionScheduler.cancel(context, comic.id)
+    suspend fun resumeLastOpenedPanelDetection(): Boolean = withContext(Dispatchers.IO) {
+        panelScheduleMutex.withLock {
+            if (panelActivatedByReader) return@withLock false
+            val comics = comicDao.getAll()
+            val lastOpened = comics
+                .filter { it.dateLastOpened != null }
+                .maxByOrNull { it.dateLastOpened ?: Long.MIN_VALUE }
+            comics.forEach { comic ->
+                if (comic.id == lastOpened?.id) PanelDetectionScheduler.enqueue(context, comic.id)
+                else PanelDetectionScheduler.cancel(context, comic.id)
+            }
+            true
         }
     }
 
     /** Makes this the only comic being Bubble Zoom indexed in the background. */
     suspend fun activateBubbleDetection(comicId: Long) = withContext(Dispatchers.IO) {
-        val comics = comicDao.getAll()
-        comics.forEach { comic ->
-            if (comic.id == comicId) BubbleDetectionScheduler.enqueue(context, comic.id)
-            else BubbleDetectionScheduler.cancel(context, comic.id)
+        bubbleScheduleMutex.withLock {
+            val comics = comicDao.getAll()
+            comics.forEach { comic ->
+                if (comic.id == comicId) BubbleDetectionScheduler.enqueue(context, comic.id)
+                else BubbleDetectionScheduler.cancel(context, comic.id)
+            }
+            if (comics.any { it.id == comicId }) bubbleActivatedByReader = true
         }
     }
 
     /** Resumes the most recently opened comic after the library/app restarts. */
-    suspend fun resumeLastOpenedBubbleDetection() = withContext(Dispatchers.IO) {
-        val comics = comicDao.getAll()
-        val lastOpened = comics
-            .filter { it.dateLastOpened != null }
-            .maxByOrNull { it.dateLastOpened ?: Long.MIN_VALUE }
-        comics.forEach { comic ->
-            if (comic.id == lastOpened?.id) BubbleDetectionScheduler.enqueue(context, comic.id)
-            else BubbleDetectionScheduler.cancel(context, comic.id)
+    suspend fun resumeLastOpenedBubbleDetection(): Boolean = withContext(Dispatchers.IO) {
+        bubbleScheduleMutex.withLock {
+            if (bubbleActivatedByReader) return@withLock false
+            val comics = comicDao.getAll()
+            val lastOpened = comics
+                .filter { it.dateLastOpened != null }
+                .maxByOrNull { it.dateLastOpened ?: Long.MIN_VALUE }
+            comics.forEach { comic ->
+                if (comic.id == lastOpened?.id) BubbleDetectionScheduler.enqueue(context, comic.id)
+                else BubbleDetectionScheduler.cancel(context, comic.id)
+            }
+            true
         }
     }
 
@@ -498,8 +668,8 @@ class ComicRepository @Inject constructor(
      */
     suspend fun detectNextBubbleBatch(
         comicId: Long,
-        detector: BubbleDetector,
-        batchSize: Int = 2
+        detector: () -> BubbleDetector,
+        batchSize: Int = if (constrainedBackgroundModelDevice) 6 else 2
     ): Boolean = withContext(Dispatchers.IO) {
         val comic = getComic(comicId) ?: return@withContext false
         val pages = getPageRefs(comic)
@@ -525,28 +695,30 @@ class ComicRepository @Inject constructor(
                     state?.status !in finished
         }
 
-        pending.take(batchSize).forEach { pageIndex ->
-            backgroundAnalysisMutex.withLock {
-                try {
-                    val pagePath = loadPage(comic, pages[pageIndex])
-                    val bubbles = getOrDetectBubbles(
-                        comic = comic,
-                        pageIndex = pageIndex,
-                        pagePath = pagePath,
-                        detector = detector
-                    )
-                    Log.d(
-                        BubbleDetectionContract.INDEX_TAG,
-                        "stage=INDEX_PAGE outcome=READY comic=$comicId page=$pageIndex bubbles=${bubbles.size}"
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    Log.w(
-                        BubbleDetectionContract.INDEX_TAG,
-                        "stage=INDEX_PAGE outcome=FAILED comic=$comicId page=$pageIndex",
-                        error
-                    )
+        if (pending.isNotEmpty()) withBackgroundModelBatch("bubble_onnx") {
+            pending.take(batchSize).forEach { pageIndex ->
+                pacedBackgroundAnalysis {
+                    try {
+                        val pagePath = loadPage(comic, pages[pageIndex])
+                        val bubbles = getOrDetectBubbles(
+                            comic = comic,
+                            pageIndex = pageIndex,
+                            pagePath = pagePath,
+                            detector = detector()
+                        )
+                        Log.d(
+                            BubbleDetectionContract.INDEX_TAG,
+                            "stage=INDEX_PAGE outcome=READY comic=$comicId page=$pageIndex bubbles=${bubbles.size}"
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w(
+                            BubbleDetectionContract.INDEX_TAG,
+                            "stage=INDEX_PAGE outcome=FAILED comic=$comicId page=$pageIndex",
+                            error
+                        )
+                    }
                 }
             }
         }
@@ -579,7 +751,7 @@ class ComicRepository @Inject constructor(
     /** Processes a bounded batch and returns true when another batch is needed. */
     suspend fun detectNextPanelBatch(
         comicId: Long,
-        detector: PanelDetector,
+        detector: () -> PanelDetector,
         batchSize: Int = 12
     ): Boolean = withContext(Dispatchers.IO) {
         val comic = getComic(comicId) ?: return@withContext false
@@ -602,38 +774,40 @@ class ComicRepository @Inject constructor(
         }.distinct().filter { it in pages.indices }
 
         val pending = priority.filter { states[it]?.status !in finished }
-        pending.take(batchSize).forEach { pageIndex ->
-            backgroundAnalysisMutex.withLock {
-                if (panelDao.beginDetectionUnlessManual(comicId, pageIndex)) {
-                    try {
-                        val pagePath = loadPage(comic, pages[pageIndex])
-                        val detected = detector.detect(pagePath, comicId, pageIndex)
-                        val status = when {
-                            detected.isEmpty() -> PanelPageStatus.FAILED
-                            detected.looksSuspicious() -> PanelPageStatus.NEEDS_REVIEW
-                            else -> PanelPageStatus.AI_DETECTED
-                        }
-                        val entities = detected.map { it.copy(id = 0).toEntity() }
-                        panelDao.replaceDetectedUnlessManual(
-                            comicId = comicId,
-                            pageIndex = pageIndex,
-                            panels = entities,
-                            finalState = PanelPageStateEntity(
+        if (pending.isNotEmpty()) withBackgroundModelBatch("deep_panel") {
+            pending.take(batchSize).forEach { pageIndex ->
+                pacedBackgroundAnalysis {
+                    if (panelDao.beginDetectionUnlessManual(comicId, pageIndex)) {
+                        try {
+                            val pagePath = loadPage(comic, pages[pageIndex])
+                            val detected = detector().detect(pagePath, comicId, pageIndex)
+                            val status = when {
+                                detected.isEmpty() -> PanelPageStatus.FAILED
+                                detected.looksSuspicious() -> PanelPageStatus.NEEDS_REVIEW
+                                else -> PanelPageStatus.AI_DETECTED
+                            }
+                            val entities = detected.map { it.copy(id = 0).toEntity() }
+                            panelDao.replaceDetectedUnlessManual(
                                 comicId = comicId,
                                 pageIndex = pageIndex,
-                                status = status.name,
-                                panelCount = entities.size,
-                                errorMessage = if (detected.isEmpty()) "No panels detected" else null
+                                panels = entities,
+                                finalState = PanelPageStateEntity(
+                                    comicId = comicId,
+                                    pageIndex = pageIndex,
+                                    status = status.name,
+                                    panelCount = entities.size,
+                                    errorMessage = if (detected.isEmpty()) "No panels detected" else null
+                                )
                             )
-                        )
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        panelDao.markFailedUnlessManual(
-                            comicId,
-                            pageIndex,
-                            error.message ?: "Page analysis failed"
-                        )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            panelDao.markFailedUnlessManual(
+                                comicId,
+                                pageIndex,
+                                error.message ?: "Page analysis failed"
+                            )
+                        }
                     }
                 }
             }

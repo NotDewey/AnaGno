@@ -31,6 +31,9 @@ import kotlin.math.abs
  * recompositions, or stale callbacks from replacing textures halfway through a
  * curl or starting a second animation on the page that was just reached.
  */
+// Identity object prevents a late render from satisfying a newer watch.
+private class OpeningGlWatch(val token: Int, val key: String)
+
 internal class PageCurlSurfaceView(
     context: Context
 ) : TextureView(context),
@@ -135,13 +138,53 @@ internal class PageCurlSurfaceView(
     override fun onSurfaceTextureDestroyed(
         surface: SurfaceTexture
     ): Boolean {
-        renderDriver.detachSurfaceBlocking()
+        // V3.19.2: measure the existing wait before changing EGL ownership.
+        val detachStart = android.os.SystemClock.elapsedRealtime()
+        try {
+            renderDriver.detachSurfaceBlocking()
+        } finally {
+            Log.i("AnagnoReaderExit", "event=surface_detach ms=${android.os.SystemClock.elapsedRealtime() - detachStart} thread=${Thread.currentThread().name}")
+        }
         return true
     }
 
-    override fun onSurfaceTextureUpdated(
-        surface: SurfaceTexture
-    ) = Unit
+    private var openingWatch: OpeningGlWatch? = null
+    private var openingReady: (() -> Unit)? = null
+
+    fun watchOpeningFrame(token: Int, key: String, onReady: () -> Unit) {
+        openingReady = onReady
+        val existing = openingWatch
+        if (existing?.token == token && existing.key == key) return
+        val watch = OpeningGlWatch(token, key)
+        openingWatch = watch
+        renderDriver.watchOpeningFrame(watch)
+        requestRender()
+    }
+
+    fun clearOpeningFrameWatch() {
+        if (openingWatch == null) return
+        openingWatch = null
+        openingReady = null
+        renderDriver.watchOpeningFrame(null)
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        val watch = openingWatch ?: return
+        if (renderDriver.swappedOpeningFrame !== watch ||
+            appliedPages?.current?.token != watch.token ||
+            appliedPages?.current?.key != watch.key
+        ) return
+        val callback = openingReady
+        clearOpeningFrameWatch()
+        // A matching flat page has been submitted by EGL and the TextureView
+        // has consumed an update. Report on the next UI animation frame.
+        postOnAnimation {
+            if (isAttachedToWindow &&
+                appliedPages?.current?.token == watch.token &&
+                appliedPages?.current?.key == watch.key
+            ) callback?.invoke()
+        }
+    }
 
     private fun setPhase(newPhase: TurnPhase, reason: String) {
         Log.d(
@@ -402,11 +445,17 @@ internal class PageCurlSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        clearOpeningFrameWatch()
         animator?.cancel()
         velocityTracker?.recycle()
         velocityTracker =
             null
-        renderDriver.shutdown()
+        val shutdownStart = android.os.SystemClock.elapsedRealtime()
+        try {
+            renderDriver.shutdown()
+        } finally {
+            Log.i("AnagnoReaderExit", "event=driver_shutdown ms=${android.os.SystemClock.elapsedRealtime() - shutdownStart} thread=${Thread.currentThread().name}")
+        }
         super.onDetachedFromWindow()
     }
 
@@ -917,6 +966,15 @@ private class PageCurlTextureRenderDriver(
     private var pendingRender =
         false
 
+    @Volatile private var openingFrameWatch: OpeningGlWatch? = null
+    @Volatile var swappedOpeningFrame: OpeningGlWatch? = null
+        private set
+
+    fun watchOpeningFrame(watch: OpeningGlWatch?) {
+        openingFrameWatch = watch
+        if (watch == null) swappedOpeningFrame = null
+    }
+
     fun queueEvent(
         event: () -> Unit
     ) {
@@ -1256,10 +1314,23 @@ private class PageCurlTextureRenderDriver(
                 TAG,
                 "eglSwapBuffers failed: ${eglError()}"
             )
+        } else {
+            val watch = openingFrameWatch
+            if (watch != null && swappedOpeningFrame !== watch &&
+                renderer.openingFlatToken == watch.token &&
+                renderer.openingFlatKey == watch.key
+            ) {
+                swappedOpeningFrame = watch
+                // A TextureView update can race the swap acknowledgement.
+                // Submit one more frame only for the first matching open,
+                // so an update after the acknowledgement is available.
+                requestRender()
+            }
         }
     }
 
     private fun releaseEgl() {
+        swappedOpeningFrame = null
         if (
             eglDisplay !=
             EGL14.EGL_NO_DISPLAY

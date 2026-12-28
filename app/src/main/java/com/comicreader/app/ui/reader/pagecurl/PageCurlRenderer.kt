@@ -497,7 +497,16 @@ internal class PageCurlRenderer : GLSurfaceView.Renderer {
         visibleWorldWidth = visibleWorldHeight * viewportAspect
     }
 
+    // GL-thread-only metadata describing the actual flat page drawn in this frame.
+    // No extra bitmaps, texture work, or allocations during normal page turns.
+    var openingFlatToken: Int? = null
+        private set
+    var openingFlatKey: String? = null
+        private set
+
     override fun onDrawFrame(gl: GL10?) {
+        openingFlatToken = null
+        openingFlatKey = null
         GLES20.glClear(
             GLES20.GL_COLOR_BUFFER_BIT or
                     GLES20.GL_DEPTH_BUFFER_BIT
@@ -543,6 +552,8 @@ internal class PageCurlRenderer : GLSurfaceView.Renderer {
                 alpha = 1f
             )
 
+            openingFlatToken = current.token
+            openingFlatKey = current.key
             advanceCommitPresentation()
             return
         }
@@ -976,6 +987,7 @@ internal class PageCurlRenderer : GLSurfaceView.Renderer {
         if (
             slot.token == validPage.token &&
             slot.key == validPage.key &&
+            slot.bitmap === validPage.bitmap &&
             slot.textureId != 0
         ) {
             Log.d(

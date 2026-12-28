@@ -1,6 +1,10 @@
 package com.comicreader.app.ui.reader.pagecurl
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.compose.foundation.background
@@ -10,20 +14,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.comicreader.app.ui.navigation.LocalOpeningPageTarget
 import com.comicreader.app.ui.reader.PageNavigationRequest
 import com.comicreader.app.ui.reader.ReaderPage
 import com.comicreader.app.ui.reader.ReadingDirection
@@ -48,8 +54,25 @@ private const val PAGE_CURL_INPUT_TAG =
 private const val PAGE_CURL_INPUT_DIAGNOSTICS =
     false
 
-private const val MAX_DECODED_PAGE_CACHE =
-    5
+private const val MAX_DECODED_PAGE_CACHE = 5
+private const val PAGE_PRIORITY_WAIT_MS = 750L
+private const val DECODE_DIAGNOSTIC_TAG = "AnagnoReaderDecode"
+
+// Diagnostic logging is opt-in; reading normally does not log each decode.
+private fun Context.readerDecodeDiagnostics(): Boolean {
+    var current: Context = this
+    while (true) {
+        if (current is Activity) {
+            return current.intent?.getBooleanExtra(
+                "anagno_diagnostic_reader_decode", false
+            ) == true
+        }
+        if (current !is ContextWrapper) return false
+        val next = current.baseContext ?: return false
+        if (next === current) return false
+        current = next
+    }
+}
 
 private fun diagnosticPageName(
     path: String?
@@ -68,6 +91,9 @@ fun OpenGlPageCurlReader(
     onPageNeeded: (Int) -> Unit,
     onToggleControls: () -> Unit
 ) {
+    val openingTarget = LocalOpeningPageTarget.current
+    val context = LocalContext.current
+    val decodeDiagnostics = remember(context) { context.readerDecodeDiagnostics() }
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -90,10 +116,8 @@ fun OpenGlPageCurlReader(
             mutableStateOf(0L)
         }
 
-        val decodedBitmapCache =
-            remember {
-                mutableStateMapOf<String, Bitmap>()
-            }
+        // Owned by this reader composition, not shared across comics.
+        val decodedBitmapCache = remember { DecodedPageCache() }
 
         var hasPresentedPage by remember {
             mutableStateOf(false)
@@ -130,181 +154,97 @@ fun OpenGlPageCurlReader(
             onNavigationConsumed(request.id)
         }
 
-        val currentDecodedPage by rememberDecodedPageBitmap(
-            path = currentPage?.localPath,
-            pageIndex = displayedPage,
-            requestedWidth = requestedWidth,
-            requestedHeight = requestedHeight,
-            onPageNeeded = onPageNeeded
-        )
-        val swipeLeftDecodedPage by rememberDecodedPageBitmap(
-            path = swipeLeftPage?.localPath,
-            pageIndex = swipeLeftIndex,
-            requestedWidth = requestedWidth,
-            requestedHeight = requestedHeight,
-            onPageNeeded = onPageNeeded
-        )
-        val swipeRightDecodedPage by rememberDecodedPageBitmap(
-            path = swipeRightPage?.localPath,
-            pageIndex = swipeRightIndex,
-            requestedWidth = requestedWidth,
-            requestedHeight = requestedHeight,
-            onPageNeeded = onPageNeeded
-        )
+        // One identity per physical page and exact decoding viewport, independent
+        // of its temporary current/left/right role.
+        val currentDecodeKey = pageDecodeKey(currentPage, displayedPage, requestedWidth, requestedHeight)
+        val leftDecodeKey = pageDecodeKey(swipeLeftPage, swipeLeftIndex, requestedWidth, requestedHeight)
+        val rightDecodeKey = pageDecodeKey(swipeRightPage, swipeRightIndex, requestedWidth, requestedHeight)
+        val activeDecodeKeys = listOfNotNull(currentDecodeKey, leftDecodeKey, rightDecodeKey).distinct()
+        val protectedDecodeKeys by rememberUpdatedState(activeDecodeKeys.toSet())
 
-        LaunchedEffect(
-            currentDecodedPage,
-            swipeLeftDecodedPage,
-            swipeRightDecodedPage
-        ) {
-            listOfNotNull(
-                currentDecodedPage,
-                swipeLeftDecodedPage,
-                swipeRightDecodedPage
-            ).forEach { decoded ->
-                if (!decoded.bitmap.isRecycled) {
-                    decodedBitmapCache[decoded.path] =
-                        decoded.bitmap
-                }
-            }
+        // Preserve the immediate same-page fallback during texture promotion.
+        // In-flight decodes are keyed by the page, not by the slot that happens
+        // to contain it. A normal page turn retains the two existing producers.
+        val currentDecodedPage = decodedBitmapCache.peek(currentDecodeKey)
+        val swipeLeftDecodedPage = decodedBitmapCache.peek(leftDecodeKey)
+        val swipeRightDecodedPage = decodedBitmapCache.peek(rightDecodeKey)
+        val currentPageBitmap = currentDecodedPage
+        val swipeLeftPageBitmap = swipeLeftDecodedPage
+        val swipeRightPageBitmap = swipeRightDecodedPage
 
-            /*
-             * Keep only the active page neighborhood plus a few recently
-             * decoded entries. The destination page used for the turn remains
-             * available when it immediately becomes the new current page.
-             */
-            val activePaths =
-                listOfNotNull(
-                    currentPage?.localPath,
-                    swipeLeftPage?.localPath,
-                    swipeRightPage?.localPath
-                ).toSet()
-
-            /*
-             * Three pages are actively needed: current, left and right.
-             * Keeping five allows two recent fallbacks without retaining a
-             * large set of full-page ARGB bitmaps on lower-memory phones.
-             */
-            if (
-                decodedBitmapCache.size >
-                MAX_DECODED_PAGE_CACHE
-            ) {
-                decodedBitmapCache.keys
-                    .filter { key ->
-                        key !in activePaths
-                    }
-                    .take(
-                        decodedBitmapCache.size -
-                                MAX_DECODED_PAGE_CACHE
-                    )
-                    .forEach { key ->
-                        decodedBitmapCache
-                            .remove(key)
-                    }
+        // Let the visible page get the first decode opportunity. Do not hold
+        // every neighbor forever if the visible file is slow or damaged.
+        val currentReady = currentPageBitmap != null
+        if (decodeDiagnostics) {
+            LaunchedEffect(displayedPage) {
+                Log.i(DECODE_DIAGNOSTIC_TAG,
+                    "event=visible_page page=$displayedPage cached=$currentReady")
             }
         }
+        var priorityWindowExpired by remember(displayedPage, currentDecodeKey) { mutableStateOf(false) }
+        LaunchedEffect(displayedPage, currentDecodeKey, currentReady) {
+            if (!currentReady) {
+                delay(PAGE_PRIORITY_WAIT_MS)
+                priorityWindowExpired = true
+            }
+        }
+        val latestOnPageNeeded by rememberUpdatedState(onPageNeeded)
 
-        /*
-         * A decoded bitmap can briefly outlive the ReaderPage that requested it
-         * while Compose is switching pages. Only expose a bitmap when its saved
-         * path still matches the page currently occupying that slot.
-         */
-        val currentPageBitmap =
-            currentDecodedPage
-                ?.takeIf { decoded ->
-                    decoded.pageIndex ==
-                            displayedPage &&
-                            currentPage?.ref?.index ==
-                            displayedPage &&
-                            decoded.path ==
-                            currentPage?.localPath
-                }
-                ?: currentPage
-                    ?.takeIf { page ->
-                        page.ref.index ==
-                                displayedPage
-                    }
-                    ?.localPath
-                    ?.let { path ->
-                        decodedBitmapCache[path]
-                            ?.takeIf { bitmap ->
-                                !bitmap.isRecycled
+        // A movable keyed group follows the page as it moves between slots.
+        // Only a new page identity, viewport, or admission change restarts work.
+        activeDecodeKeys.forEach { decodeKey ->
+            key(decodeKey) {
+                val mayDecode = decodeKey == currentDecodeKey || currentReady || priorityWindowExpired
+                LaunchedEffect(decodeKey, mayDecode) {
+                    if (!mayDecode) return@LaunchedEffect
+                    val cached = decodedBitmapCache.peek(decodeKey)
+                    if (cached != null) {
+                        // File metadata is checked on IO, not on the UI thread.
+                        val intact = withContext(Dispatchers.IO) {
+                            readPageFileStamp(decodeKey.path) == cached.stamp
+                        }
+                        if (intact && !cached.bitmap.isRecycled) {
+                            decodedBitmapCache.store(cached, protectedDecodeKeys)
+                            if (decodeDiagnostics) {
+                                Log.i(DECODE_DIAGNOSTIC_TAG,
+                                    "event=cache_hit page=${decodeKey.pageIndex}")
                             }
-                            ?.let { bitmap ->
-                                DecodedPageBitmap(
-                                    pageIndex =
-                                        displayedPage,
-                                    path = path,
-                                    bitmap = bitmap
-                                )
-                            }
+                            return@LaunchedEffect
+                        }
+                        decodedBitmapCache.removeIfSame(cached)
                     }
 
-        val swipeLeftPageBitmap =
-            swipeLeftDecodedPage
-                ?.takeIf { decoded ->
-                    decoded.pageIndex ==
-                            swipeLeftIndex &&
-                            swipeLeftPage?.ref?.index ==
-                            swipeLeftIndex &&
-                            decoded.path ==
-                            swipeLeftPage?.localPath
+                    var reloadRequested = false
+                    repeat(14) { attempt ->
+                        val startMs = if (decodeDiagnostics) SystemClock.elapsedRealtime() else 0L
+                        val decoded = withContext(Dispatchers.IO) {
+                            decodeVerifiedPage(decodeKey)
+                        }
+                        if (decoded != null) {
+                            // Publish the cache entry BEFORE the renderer can see
+                            // it, so rapid promotion never misses the cached page.
+                            decodedBitmapCache.store(decoded, protectedDecodeKeys)
+                            if (decodeDiagnostics) {
+                                Log.i(DECODE_DIAGNOSTIC_TAG,
+                                    "event=decoded page=${decodeKey.pageIndex} " +
+                                        "ms=${SystemClock.elapsedRealtime() - startMs} " +
+                                        "attempt=${attempt + 1} size=${decoded.bitmap.width}x${decoded.bitmap.height}")
+                            }
+                            return@LaunchedEffect
+                        }
+                        if (!reloadRequested) {
+                            reloadRequested = true
+                            latestOnPageNeeded(decodeKey.pageIndex)
+                        }
+                        delay(if (attempt < 4) 70L else 150L)
+                    }
+                    if (decodeDiagnostics) {
+                        Log.i(DECODE_DIAGNOSTIC_TAG,
+                            "event=decode_exhausted page=${decodeKey.pageIndex}")
+                    }
                 }
-                ?: swipeLeftPage
-                    ?.takeIf { page ->
-                        page.ref.index ==
-                                swipeLeftIndex
-                    }
-                    ?.localPath
-                    ?.let { path ->
-                        decodedBitmapCache[path]
-                            ?.takeIf { bitmap ->
-                                !bitmap.isRecycled
-                            }
-                            ?.let { bitmap ->
-                                DecodedPageBitmap(
-                                    pageIndex =
-                                        requireNotNull(
-                                            swipeLeftIndex
-                                        ),
-                                    path = path,
-                                    bitmap = bitmap
-                                )
-                            }
-                    }
-
-        val swipeRightPageBitmap =
-            swipeRightDecodedPage
-                ?.takeIf { decoded ->
-                    decoded.pageIndex ==
-                            swipeRightIndex &&
-                            swipeRightPage?.ref?.index ==
-                            swipeRightIndex &&
-                            decoded.path ==
-                            swipeRightPage?.localPath
-                }
-                ?: swipeRightPage
-                    ?.takeIf { page ->
-                        page.ref.index ==
-                                swipeRightIndex
-                    }
-                    ?.localPath
-                    ?.let { path ->
-                        decodedBitmapCache[path]
-                            ?.takeIf { bitmap ->
-                                !bitmap.isRecycled
-                            }
-                            ?.let { bitmap ->
-                                DecodedPageBitmap(
-                                    pageIndex =
-                                        requireNotNull(
-                                            swipeRightIndex
-                                        ),
-                                    path = path,
-                                    bitmap = bitmap
-                                )
-                            }
-                    }
+            }
+        }
 
         LaunchedEffect(currentPageBitmap?.path) {
             if (currentPageBitmap != null) {
@@ -495,6 +435,15 @@ fun OpenGlPageCurlReader(
                     swipeRight =
                         outgoingSwipeRight
                 )
+                if (openingTarget != null && openingTarget.handoff.reason == null &&
+                    outgoingCurrent != null && outgoingCurrent.token == openingTarget.index
+                ) {
+                    view.watchOpeningFrame(outgoingCurrent.token, outgoingCurrent.key) {
+                        openingTarget.handoff.complete("gl_texture_updated")
+                    }
+                } else {
+                    view.clearOpeningFrameWatch()
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -513,79 +462,93 @@ fun OpenGlPageCurlReader(
     }
 }
 
-private data class DecodedPageBitmap(
-    val pageIndex: Int,
+private data class PageDecodeKey(
     val path: String,
-    val bitmap: Bitmap
+    val pageIndex: Int,
+    val requestedWidth: Int,
+    val requestedHeight: Int
 )
 
-@Composable
-private fun rememberDecodedPageBitmap(
-    path: String?,
-    pageIndex: Int?,
-    requestedWidth: Int,
-    requestedHeight: Int,
-    onPageNeeded: (Int) -> Unit
-): State<DecodedPageBitmap?> =
-    produceState<DecodedPageBitmap?>(
-        initialValue = null,
-        key1 = path,
-        key2 = requestedWidth,
-        key3 = requestedHeight to pageIndex
-    ) {
-        /*
-         * Reader pages live in a cache directory. A page can be removed and
-         * recreated while Compose still holds the old path for one frame.
-         * Decode from streams, catch that race, ask the ViewModel to reload
-         * the page, and keep retrying the same path while the cache file is
-         * rebuilt.
-         */
-        value = null
+private data class PageFileStamp(val length: Long, val modifiedMillis: Long)
 
-        if (
-            path == null ||
-            pageIndex == null
-        ) {
-            return@produceState
-        }
+private data class DecodedPageBitmap(
+    val key: PageDecodeKey,
+    val stamp: PageFileStamp,
+    val bitmap: Bitmap
+) {
+    val pageIndex: Int get() = key.pageIndex
+    val path: String get() = key.path
+}
 
-        var reloadRequested = false
+private fun pageDecodeKey(
+    page: ReaderPage?,
+    index: Int?,
+    width: Int,
+    height: Int
+): PageDecodeKey? {
+    val candidate = page ?: return null
+    val expected = index ?: return null
+    if (candidate.ref.index != expected) return null
+    val path = candidate.localPath ?: return null
+    return PageDecodeKey(path, expected, width, height)
+}
 
-        repeat(14) { attempt ->
-            val decodedBitmap =
-                withContext(Dispatchers.IO) {
-                    decodeSampledBitmapSafely(
-                        path = path,
-                        requestedWidth =
-                            requestedWidth,
-                        requestedHeight =
-                            requestedHeight
-                    )
-                }
+// All cache bookkeeping stays on the main thread. The state map exposes only
+// completed bitmaps to Compose; the non-observable list tracks real recency.
+private class DecodedPageCache {
+    private val entries = mutableStateMapOf<PageDecodeKey, DecodedPageBitmap>()
+    private val recent = LinkedHashSet<PageDecodeKey>()
 
-            if (decodedBitmap != null) {
-                value = DecodedPageBitmap(
-                    pageIndex = pageIndex,
-                    path = path,
-                    bitmap = decodedBitmap
-                )
-                return@produceState
-            }
+    fun peek(key: PageDecodeKey?): DecodedPageBitmap? =
+        key?.let { entries[it] }?.takeUnless { it.bitmap.isRecycled }
 
-            if (!reloadRequested) {
-                reloadRequested = true
-                onPageNeeded(pageIndex)
-            }
-
-            delay(
-                if (attempt < 4) {
-                    70L
-                } else {
-                    150L
-                }
-            )
+    fun store(decoded: DecodedPageBitmap, protectedKeys: Set<PageDecodeKey>) {
+        if (decoded.bitmap.isRecycled) return
+        entries[decoded.key] = decoded
+        recent.remove(decoded.key)
+        recent.add(decoded.key)
+        while (entries.size > MAX_DECODED_PAGE_CACHE) {
+            val victim = recent.firstOrNull { it !in protectedKeys } ?: break
+            recent.remove(victim)
+            entries.remove(victim)
+            // Do not recycle: GL may still own this same Bitmap instance.
         }
     }
+
+    fun removeIfSame(decoded: DecodedPageBitmap) {
+        if (entries[decoded.key] === decoded) {
+            entries.remove(decoded.key)
+            recent.remove(decoded.key)
+        }
+    }
+}
+
+// Executed only on Dispatchers.IO. Do not reuse a cache entry if the source
+// file disappeared or its last modified time/length changed.
+private fun readPageFileStamp(path: String): PageFileStamp? = try {
+    val file = File(path)
+    val length = file.length()
+    if (!file.isFile || length <= 0L) null
+    else PageFileStamp(length, file.lastModified())
+} catch (_: SecurityException) {
+    null
+}
+
+private fun decodeVerifiedPage(key: PageDecodeKey): DecodedPageBitmap? {
+    val before = readPageFileStamp(key.path) ?: return null
+    val bitmap = decodeSampledBitmapSafely(
+        path = key.path,
+        requestedWidth = key.requestedWidth,
+        requestedHeight = key.requestedHeight
+    ) ?: return null
+    val after = readPageFileStamp(key.path)
+    if (before != after) {
+        // This new bitmap was never published to Compose or GL.
+        bitmap.recycle()
+        return null
+    }
+    return DecodedPageBitmap(key, before, bitmap)
+}
 
 private fun decodeSampledBitmapSafely(
     path: String,

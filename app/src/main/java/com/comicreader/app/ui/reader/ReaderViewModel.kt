@@ -16,6 +16,11 @@ import com.comicreader.app.domain.model.Bubble
 import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.Panel
 import dagger.hilt.android.lifecycle.HiltViewModel
+import com.comicreader.app.ui.navigation.OpeningDiagnostics
+import com.comicreader.app.ui.navigation.OpeningReadAhead
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,7 +90,9 @@ class ReaderViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val comicId: Long = checkNotNull(savedStateHandle["comicId"])
+    private var openingSession = OpeningDiagnostics.take(comicId)
     private val pageLoadJobs = mutableMapOf<Int, Job>()
+    private var initialPageLoad: Job? = null
     private val bookmarkMutationsInFlight = mutableSetOf<Int>()
     private var nextTemporaryPanelId = -1L
     private var bubbleLoadJob: Job? = null
@@ -105,6 +112,7 @@ class ReaderViewModel @Inject constructor(
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
 
     init {
+        openingSession?.mark("reader_vm_created")
         loadComic()
 
         viewModelScope.launch {
@@ -142,8 +150,11 @@ class ReaderViewModel @Inject constructor(
         if (page.localPath?.let { File(it).isFile } == true) return
         if (pageLoadJobs[index]?.isActive == true) return
 
+        val startupDependency = initialPageLoad.takeIf { index != state.currentPage }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
+                // Do not compete with the initial visible page during startup.
+                startupDependency?.join()
                 val path =
                     repository.loadPage(
                         comic,
@@ -1137,13 +1148,41 @@ class ReaderViewModel @Inject constructor(
     private suspend fun loadComicContent() {
         clearPreviewRequest()
 
+        // Take once. Reopening/relinking without a matching handoff uses the
+        // original repository path. Always read current comic metadata from Room.
+        val preparation = OpeningReadAhead.take(comicId)
         var loadedComic: Comic? =
             null
         try {
             loadedComic = repository.getComic(comicId)
                 ?: error("Comic not found")
-            repository.activatePanelDetection(comicId)
-            val refs = repository.getPageRefs(loadedComic)
+            val preparedRefs = if (preparation != null) {
+                if (preparation.comic.uri == loadedComic.uri &&
+                    preparation.comic.pageCount == loadedComic.pageCount
+                ) {
+                    val refs = try {
+                        preparation.result.await()
+                    } catch (cancelled: CancellationException) {
+                        // A cancelled optional producer is a cache miss; a
+                        // cancelled reader must not start new I/O.
+                        currentCoroutineContext().ensureActive()
+                        null
+                    }
+                    if (!refs.isNullOrEmpty()) {
+                        openingSession?.mark("page_refs_prefetch_used")
+                        refs
+                    } else {
+                        openingSession?.mark("page_refs_prefetch_fallback", "reason=unavailable")
+                        null
+                    }
+                } else {
+                    preparation.result.cancelAndJoin()
+                    openingSession?.mark("page_refs_prefetch_fallback", "reason=metadata_changed")
+                    null
+                }
+            } else null
+            val refs = preparedRefs ?: repository.getPageRefs(loadedComic)
+            openingSession?.mark("page_refs_ready")
             require(refs.isNotEmpty()) { "This comic has no readable pages" }
             val savedMode = preferences.readingMode(comicId).first()
             val savedDirection = preferences.readingDirection(comicId).first()
@@ -1151,6 +1190,7 @@ class ReaderViewModel @Inject constructor(
             val currentPage = loadedComic.lastReadPage.coerceIn(0, refs.lastIndex)
             pageLoadJobs.values.forEach(Job::cancel)
             pageLoadJobs.clear()
+            initialPageLoad = null
             _uiState.value = _uiState.value.copy(
                 comic = loadedComic,
                 pages = refs.map(::ReaderPage),
@@ -1161,17 +1201,50 @@ class ReaderViewModel @Inject constructor(
                 errorMessage = null,
                 navigationRequest = null
             )
+            openingSession?.mark("reader_state_ready")
             requestPage(currentPage)
+            val firstLoad = pageLoadJobs[currentPage]
+            initialPageLoad = firstLoad
             requestPage(currentPage - 1)
             requestPage(currentPage + 1)
-            repository.activateBubbleDetection(comicId)
+            try {
+                firstLoad?.join()
+                val pageReady = _uiState.value.pages.getOrNull(currentPage)?.localPath != null
+                openingSession?.mark(if (pageReady) "page_file_ready" else "page_file_missing")
+                openingSession = null
+            } finally {
+                if (initialPageLoad === firstLoad) initialPageLoad = null
+            }
+            // Schedule indexing only after the initial extraction has settled.
+            // Existing workers may already be active; their policy is unchanged.
+            try {
+                repository.activatePanelDetection(comicId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("ReaderViewModel", "Could not schedule panel indexing", error)
+            }
+            try {
+                repository.activateBubbleDetection(comicId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("ReaderViewModel", "Could not schedule bubble indexing", error)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
+            openingSession?.mark("reader_error")
+            openingSession = null
             _uiState.value = _uiState.value.copy(
                 comic = loadedComic,
                 pages = emptyList(),
                 isLoading = false,
                 errorMessage = e.message ?: "Couldn't open this comic"
             )
+        } finally {
+            // A reader that exits during lookup must not leave unclaimed I/O.
+            preparation?.result?.cancel()
         }
     }
 }

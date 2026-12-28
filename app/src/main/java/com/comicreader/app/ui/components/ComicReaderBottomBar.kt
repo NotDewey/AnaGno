@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -492,7 +493,18 @@ fun ComicReaderBottomBar(
                 )
             }
 
+            // V3.19.1: the contextual action is decorative until separated.
+            // An alpha-zero or disabled pointer-input node can still win hit
+            // testing against the underlying Ratings button.
+            val actionCanReceiveInput =
+                shouldRevealAction &&
+                    progress >= 0.999f &&
+                    activeContextualAction != null &&
+                    renderedAction?.route == activeContextualAction.route &&
+                    actionX >= mainRight + 8.dp
+
             renderedAction
+                ?.takeIf { actionAlpha > 0f }
                 ?.let { action ->
                     /*
                      * Contextual action bubble.
@@ -517,6 +529,13 @@ fun ComicReaderBottomBar(
                                 )
                                 .size(
                                     actionSize
+                                )
+                                .then(
+                                    if (actionCanReceiveInput) {
+                                        Modifier.liquidAction(depth = false)
+                                    } else {
+                                        Modifier
+                                    }
                                 )
                                 .graphicsLayer {
                                     alpha =
@@ -582,18 +601,9 @@ fun ComicReaderBottomBar(
                             contentAlignment =
                                 Alignment.Center
                         ) {
-                            IconButton(
-                                onClick =
-                                    action.onClick,
-                                enabled =
-                                    activeContextualAction !=
-                                            null &&
-                                            actionAlpha >
-                                            0.15f,
-                                modifier =
-                                    Modifier.size(
-                                        58.dp
-                                    )
+                            ContextualDockIconButton(
+                                interactive = actionCanReceiveInput,
+                                onClick = { activeContextualAction?.onClick?.invoke() }
                             ) {
                                 Icon(
                                     imageVector =
@@ -635,6 +645,13 @@ fun ComicReaderBottomBar(
                                 .size(
                                     actionSize
                                 )
+                                .then(
+                                    if (actionCanReceiveInput) {
+                                        Modifier.liquidAction(depth = false)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                                 .graphicsLayer {
                                     alpha =
                                         actionAlpha
@@ -650,18 +667,9 @@ fun ComicReaderBottomBar(
                                 contentAlignment =
                                     Alignment.Center
                             ) {
-                                IconButton(
-                                    onClick =
-                                        action.onClick,
-                                    enabled =
-                                        activeContextualAction !=
-                                                null &&
-                                                actionAlpha >
-                                                0.15f,
-                                    modifier =
-                                        Modifier.size(
-                                            58.dp
-                                        )
+                                ContextualDockIconButton(
+                                    interactive = actionCanReceiveInput,
+                                    onClick = { activeContextualAction?.onClick?.invoke() }
                                 ) {
                                     Icon(
                                         imageVector =
@@ -669,10 +677,7 @@ fun ComicReaderBottomBar(
                                         contentDescription =
                                             action
                                                 .contentDescription,
-                                        tint =
-                                            MaterialTheme
-                                                .colorScheme
-                                                .onPrimaryContainer,
+                                        tint = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onPrimaryContainer else Color.White,
                                         modifier = Modifier
                                             .size(
                                                 30.dp
@@ -694,6 +699,25 @@ fun ComicReaderBottomBar(
                         }
                     }
                 }
+        }
+    }
+}
+
+// While the action is entering or retracting, keep its icon visible
+// but do not attach an IconButton or pointer-input modifier to its surface.
+@Composable
+private fun ContextualDockIconButton(
+    interactive: Boolean,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    if (interactive) {
+        IconButton(onClick = onClick, modifier = Modifier.size(58.dp)) {
+            content()
+        }
+    } else {
+        Box(modifier = Modifier.size(58.dp), contentAlignment = Alignment.Center) {
+            content()
         }
     }
 }
@@ -1053,19 +1077,7 @@ fun GlassNavigationSurface(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
-                        MaterialTheme
-                            .colorScheme
-                            .primaryContainer
-                            .copy(
-                                alpha =
-                                    if (
-                                        darkTheme
-                                    ) {
-                                        0.58f
-                                    } else {
-                                        0.86f
-                                    }
-                            )
+                        if (darkTheme) Brush.linearGradient(listOf(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.58f), MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.58f))) else Brush.linearGradient(listOf(Color(0xFF4675C3), Color(0xFF315DAB), Color(0xFF284E94)))
                     )
             )
         }
@@ -1078,6 +1090,7 @@ private fun navigateToBottomDestination(
     navController: NavHostController,
     route: String
 ) {
+    android.util.Log.d("AnagnoDock", "tap from=${navController.currentDestination?.route} to=$route")
     navController.navigate(
         route
     ) {
@@ -1096,6 +1109,7 @@ private fun navigateToBottomDestination(
         restoreState =
             true
     }
+    android.util.Log.d("AnagnoDock", "destination=${navController.currentDestination?.route} requested=$route")
 }
 
 @Composable

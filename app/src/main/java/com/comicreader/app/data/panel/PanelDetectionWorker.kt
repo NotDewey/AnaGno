@@ -8,12 +8,15 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.comicreader.app.data.repository.BackgroundAnalysisDeferred
 import com.comicreader.app.data.repository.ComicRepository
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 private const val COMIC_ID_KEY = "comic_id"
 private const val WORK_NAME_PREFIX = "panel-detection-"
@@ -43,10 +46,16 @@ class PanelDetectionWorker(
         return try {
             val hasMore = dependencies.comicRepository().detectNextPanelBatch(
                 comicId = comicId,
-                detector = dependencies.panelDetector()
+                detector = { dependencies.panelDetector() }
             )
             if (hasMore) PanelDetectionScheduler.enqueueContinuation(applicationContext, comicId)
             Result.success()
+        } catch (deferred: BackgroundAnalysisDeferred) {
+            // Keep finished pages and resume with a fresh bounded continuation.
+            PanelDetectionScheduler.enqueueContinuation(applicationContext, comicId, deferred.delaySeconds)
+            Result.success()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: SecurityException) {
             Result.failure(workDataOf("error" to (error.message ?: "Comic permission was lost")))
         } catch (error: IOException) {
@@ -68,12 +77,12 @@ object PanelDetectionScheduler {
         )
     }
 
-    fun enqueueContinuation(context: Context, comicId: Long) {
+    fun enqueueContinuation(context: Context, comicId: Long, delaySeconds: Long = 0L) {
         WorkManager.getInstance(context)
             .beginUniqueWork(
                 workName(comicId),
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
-                request(comicId)
+                request(comicId, delaySeconds)
             )
             .enqueue()
     }
@@ -82,7 +91,8 @@ object PanelDetectionScheduler {
         WorkManager.getInstance(context).cancelUniqueWork(workName(comicId))
     }
 
-    private fun request(comicId: Long) = OneTimeWorkRequestBuilder<PanelDetectionWorker>()
+    private fun request(comicId: Long, delaySeconds: Long = 0L) = OneTimeWorkRequestBuilder<PanelDetectionWorker>()
+        .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
         .setInputData(workDataOf(COMIC_ID_KEY to comicId))
         .setConstraints(
             Constraints.Builder()

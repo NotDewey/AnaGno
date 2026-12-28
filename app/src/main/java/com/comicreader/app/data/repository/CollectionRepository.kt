@@ -178,4 +178,18 @@ class CollectionRepository @Inject constructor(
 
         collectionDao.deleteByIds(uniqueIds)
     }
+
+    suspend fun updateCollection(collectionId: Long, name: String, comicIds: List<Long>, coverId: Long?, style: CollectionLayoutStyle) {
+        val ids = comicIds.distinct()
+        require(name.isNotBlank())
+        require(if (ids.isEmpty()) coverId == null else coverId in ids)
+        database.withTransaction {
+            check(collectionDao.updateDetails(collectionId, name.trim(), coverId, style.name, System.currentTimeMillis()) == 1)
+            collectionDao.clearMemberships(collectionId)
+            if (ids.isNotEmpty()) collectionDao.insertMemberships(ids.mapIndexed { index, id ->
+                CollectionComicCrossRef(collectionId = collectionId, comicId = id, position = index)
+            })
+        }
+    }
+
 }

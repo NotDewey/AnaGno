@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import com.comicreader.app.R
 import org.tensorflow.lite.Interpreter
+import com.comicreader.app.data.inference.IdleModelResource
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
@@ -33,16 +34,18 @@ class DeepPanel {
         const val modelInputImageSize = 224
 
         @Volatile
-        private var interpreter: Interpreter? = null
+        private var modelContext: Context? = null
+
+        private val interpreter = IdleModelResource<Interpreter>(
+            "deep_panel", 60_000L
+        ) { it.close() }
 
         fun initialize(context: Context) {
-            if (interpreter != null) return
-
-            synchronized(this) {
-                if (interpreter == null) {
-                    interpreter = Interpreter(loadModel(context.applicationContext))
-                }
-            }
+            val appContext = context.applicationContext
+            modelContext = appContext
+            interpreter.withModel(
+                { Interpreter(loadModel(appContext)) }
+            ) { Unit }
         }
 
         private fun loadModel(context: Context): ByteBuffer {
@@ -59,7 +62,7 @@ class DeepPanel {
     }
 
     fun extractPanelsInfo(bitmap: Bitmap): PredictionResult {
-        val runtime = interpreter
+        val context = modelContext
             ?: error("DeepPanel.initialize(context) must be called before detection")
 
         val resizedImage = resizeInput(bitmap)
@@ -74,8 +77,12 @@ class DeepPanel {
                 }
             }
 
-            synchronized(runtime) {
-                runtime.run(modelInput, prediction)
+            interpreter.withModel(
+                { Interpreter(loadModel(context)) }
+            ) { runtime ->
+                synchronized(runtime) {
+                    runtime.run(modelInput, prediction)
+                }
             }
 
             return extractPanelsFromPrediction(

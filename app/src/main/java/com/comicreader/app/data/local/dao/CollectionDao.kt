@@ -106,4 +106,11 @@ interface CollectionDao {
     suspend fun deleteByIds(
         collectionIds: List<Long>
     )
+
+    @Query("DELETE FROM collection_comics WHERE collectionId = :collectionId")
+    suspend fun clearMemberships(collectionId: Long)
+
+    @Query("UPDATE comic_collections SET name = :name, coverComicId = :coverId, layoutStyle = :style, dateUpdated = :updatedAt WHERE id = :collectionId")
+    suspend fun updateDetails(collectionId: Long, name: String, coverId: Long?, style: String, updatedAt: Long): Int
+
 }

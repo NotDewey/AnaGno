@@ -13,6 +13,7 @@ import android.util.Log
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import com.comicreader.app.data.inference.IdleModelResource
 import com.comicreader.app.domain.model.Bubble
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +103,11 @@ class BubbleDetector @Inject constructor(
     private val textAnalyzer: DialogueTextAnalyzer
 ) {
     private val environment: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
-    private val session: OrtSession by lazy {
+    private val session = IdleModelResource<OrtSession>(
+        "bubble_onnx", 60_000L
+    ) { it.close() }
+
+    private fun createSession(): OrtSession =
         OrtSession.SessionOptions().use { options ->
             options.setIntraOpNumThreads(2)
             options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -110,7 +115,6 @@ class BubbleDetector @Inject constructor(
                 environment.createSession(model.readBytes(), options)
             }
         }
-    }
 
     suspend fun detect(pagePath: String, comicId: Long, pageIndex: Int): List<Bubble> =
         withContext(Dispatchers.Default) {
@@ -131,17 +135,19 @@ class BubbleDetector @Inject constructor(
                     FloatBuffer.wrap(input),
                     longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
                 ).use { tensor ->
-                    session.run(mapOf(session.inputNames.first() to tensor)).use { result ->
-                        val predictionTensor = result[0] as OnnxTensor
-                        val prototypeTensor = result[1] as OnnxTensor
-                        decodeDetections(
-                            predictionTensor.floatBuffer,
-                            predictionTensor.info.shape,
-                            prototypeTensor.floatBuffer,
-                            prototypeTensor.info.shape,
-                            source,
-                            letterbox
-                        )
+                    session.withModel(::createSession) { runtime ->
+                        runtime.run(mapOf(runtime.inputNames.first() to tensor)).use { result ->
+                            val predictionTensor = result[0] as OnnxTensor
+                            val prototypeTensor = result[1] as OnnxTensor
+                            decodeDetections(
+                                predictionTensor.floatBuffer,
+                                predictionTensor.info.shape,
+                                prototypeTensor.floatBuffer,
+                                prototypeTensor.info.shape,
+                                source,
+                                letterbox
+                            )
+                        }
                     }
                 }
                 val textRegions = textRegionsDeferred.await()

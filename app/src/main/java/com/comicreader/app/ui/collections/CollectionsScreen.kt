@@ -1,6 +1,56 @@
 package com.comicreader.app.ui.collections
 
+import com.comicreader.app.ui.components.liquidAction
+import com.comicreader.app.ui.navigation.rememberComicOpeningSource
+import com.comicreader.app.ui.components.comicReaderDockShade
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.runtime.key
+import androidx.compose.material3.SheetValue
+import androidx.compose.material.icons.filled.LibraryBooks
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.ViewQuilt
+import androidx.compose.material.icons.filled.Reorder
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.foundation.Canvas
 import android.os.Build
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.CardDefaults
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
@@ -14,6 +64,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -54,6 +106,8 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -111,6 +165,8 @@ import com.comicreader.app.domain.model.CollectionLayoutStyle
 import com.comicreader.app.ui.components.ContextualDockAction
 import com.comicreader.app.ui.components.SearchPill
 import com.comicreader.app.ui.components.TopSearchBar
+import com.comicreader.app.ui.library.ComicDetailsSheet
+import com.comicreader.app.ui.library.LibraryViewModel
 import com.comicreader.app.ui.haptics.AppHaptics
 import com.comicreader.app.ui.haptics.HapticThrottle
 import kotlinx.coroutines.launch
@@ -131,8 +187,12 @@ fun CollectionsScreen(
     val state by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
     var isEditing by rememberSaveable { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var managementTarget by remember { mutableStateOf<ComicCollection?>(null) }
     var renameTarget by remember { mutableStateOf<ComicCollection?>(null) }
     var renameText by remember { mutableStateOf("") }
     var addComicsTarget by remember {
@@ -179,6 +239,7 @@ fun CollectionsScreen(
 
     val canShowContextualAction =
         !isEditing &&
+                managementTarget == null &&
                 state.draft == null &&
                 carouselCollectionId == null &&
                 addComicsTarget == null &&
@@ -230,7 +291,7 @@ fun CollectionsScreen(
     }
 
     carouselCollection?.let { collection ->
-        CollectionCarouselSheet(
+        CollectionBrowsingSheet(
             collection = collection,
             skipEnterAnimation =
                 carouselHasBeenPresented,
@@ -268,6 +329,14 @@ fun CollectionsScreen(
         )
     }
 
+    managementTarget?.let { collection ->
+        CollectionManagementSheet(collection, state.libraryComics, state.isSaving,
+            onSave = { name, ids, cover, style, onError ->
+                viewModel.updateCollection(collection.id, name, ids, cover, style, { managementTarget = null }, onError)
+            },
+            onDelete = { managementTarget = null; selectedIds = setOf(collection.id); showDeleteConfirmation = true },
+            onDismiss = { managementTarget = null })
+    }
     state.draft?.let { draft ->
         CreateCollectionSheet(
             draft = draft,
@@ -473,30 +542,49 @@ fun CollectionsScreen(
                 .fillMaxSize()
         ) {
             if (!isEditing) {
-                TopSearchBar(
-                    title = "Collections",
-                    query = state.searchQuery,
-                    onQueryChange =
-                        viewModel::onSearchQueryChanged,
-                    placeholder = "Search collections",
-                    trailing = {
-                        IconButton(
-                            onClick = {
-                                viewModel.onSearchQueryChanged("")
-                                isEditing = true
-                            },
-                            enabled =
-                                state.totalCollectionCount > 0
-                        ) {
-                            Icon(
-                                imageVector =
-                                    Icons.Default.Tune,
-                                contentDescription =
-                                    "Manage collections"
-                            )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Collections", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp),
+                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    FilledTonalIconButton(modifier = Modifier.liquidAction(depth = false), colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB),
+                        contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White
+                    ), onClick = {
+                        searchExpanded = !searchExpanded
+                        if (!searchExpanded) viewModel.onSearchQueryChanged("")
+                    }) {
+                        Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
+                            contentDescription = if (searchExpanded) "Close search" else "Search collections")
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Collection options")
+                        }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(text = { Text("Create collection") }, onClick = {
+                                menuExpanded = false
+                                viewModel.startCreation()
+                            })
+                            DropdownMenuItem(text = { Text("Manage collections") },
+                                enabled = state.totalCollectionCount > 0, onClick = {
+                                    menuExpanded = false
+                                    searchExpanded = false
+                                    viewModel.onSearchQueryChanged("")
+                                    isEditing = true
+                                })
                         }
                     }
-                )
+                }
+                if (searchExpanded) {
+                    SearchPill(query = state.searchQuery, onQueryChange = viewModel::onSearchQueryChanged,
+                        placeholder = "Search collections",
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                            .focusRequester(searchFocus))
+                    LaunchedEffect(Unit) { searchFocus.requestFocus() }
+                }
             }
 
             when {
@@ -564,10 +652,9 @@ fun CollectionsScreen(
                                         }
                                 },
                                 onLongPress = {
-                                    viewModel.onSearchQueryChanged("")
-                                    isEditing = true
-                                    selectedIds =
-                                        selectedIds + collection.id
+                                    if (isEditing) {
+                                        selectedIds = if (collection.id in selectedIds) selectedIds - collection.id else selectedIds + collection.id
+                                    } else managementTarget = collection
                                 }
                             )
                         }
@@ -610,7 +697,22 @@ private fun CollectionRow(
     onToggleSelection: () -> Unit,
     onLongPress: () -> Unit
 ) {
-    val shape = MaterialTheme.shapes.large
+    val editInteraction = remember { MutableInteractionSource() }
+    val editPressed by editInteraction.collectIsPressedAsState()
+    val editScale by animateFloatAsState(
+        targetValue = if (editPressed) 0.97f else 1f,
+        animationSpec = androidx.compose.animation.core.spring(),
+        label = "Edit press feedback"
+    )
+    val editHaptics = LocalHapticFeedback.current
+
+    val shape = RoundedCornerShape(18.dp)
+    val dark = isSystemInDarkTheme()
+    val colors = MaterialTheme.colorScheme
+    val dockShade = Color.White.copy(alpha = 0.025f).compositeOver(
+        colors.surface.copy(alpha = 0.42f).compositeOver(colors.surface.copy(alpha = 0.74f)))
+    val glass = Brush.linearGradient(listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE)))
+    val rim = Brush.linearGradient(listOf(Color.White.copy(alpha = 0.85f), Color(0xFFD2D3D7)))
     val selectedBorder =
         if (isSelected) {
             Modifier.border(
@@ -624,10 +726,15 @@ private fun CollectionRow(
 
     Card(
         shape = shape,
+        colors = CardDefaults.cardColors(containerColor = if (dark) dockShade else Color.Transparent,
+            contentColor = colors.onSurface),
+        border = if (dark) androidx.compose.foundation.BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.5f)) else null,
         modifier = Modifier
+            .graphicsLayer { scaleX = editScale; scaleY = editScale }
             .fillMaxWidth()
+            .then(if (!dark) Modifier.shadow(3.dp, shape, clip = false).background(glass, shape).border(1.dp, rim, shape) else Modifier)
             .then(selectedBorder)
-            .combinedClickable(
+            .combinedClickable(interactionSource = editInteraction, indication = androidx.compose.foundation.LocalIndication.current,
                 onClick = {
                     if (isEditing) {
                         onToggleSelection()
@@ -635,7 +742,7 @@ private fun CollectionRow(
                         onClick()
                     }
                 },
-                onLongClick = onLongPress
+                onLongClick = { editHaptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() }
             )
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -999,20 +1106,35 @@ private fun CollectionTitleAndCount(
     collection: ComicCollection,
     modifier: Modifier = Modifier
 ) {
+    val total = collection.comics.size
+    val completed = collection.comics.count { it.isFinished }
     Column(modifier = modifier) {
         Text(
             text = collection.name,
             style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
         Spacer(Modifier.height(3.dp))
         Text(
-            text = "${collection.comics.size} comic" +
-                    if (collection.comics.size == 1) "" else "s",
+            text = "$total comic" + if (total == 1) "" else "s",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (total > 0) {
+            Spacer(Modifier.height(6.dp))
+            Text("$completed of $total completed", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(5.dp))
+            Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape)
+                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))) {
+                if (completed > 0) {
+                    Box(Modifier.fillMaxWidth(completed.toFloat() / total).fillMaxHeight()
+                        .clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+                }
+            }
+        }
     }
 }
 
@@ -1021,7 +1143,7 @@ private fun CollectionTitleAndCount(
     ExperimentalFoundationApi::class
 )
 @Composable
-private fun CollectionCarouselSheet(
+private fun CollectionBrowsingSheet(
     collection: ComicCollection,
     skipEnterAnimation: Boolean,
     initialSelectedComicId: Long?,
@@ -1029,6 +1151,203 @@ private fun CollectionCarouselSheet(
     onFocusedComicChanged: (Long) -> Unit,
     onDismiss: () -> Unit,
     onComicClick: (Comic) -> Unit
+) {
+    val libraryViewModel: LibraryViewModel = hiltViewModel()
+    val libraryState by libraryViewModel.uiState.collectAsState()
+    val context = LocalContext.current
+    val preferences = remember(context) {
+        context.getSharedPreferences("collection_browsing", android.content.Context.MODE_PRIVATE)
+    }
+    val gridState = rememberLazyGridState()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetColor = BottomSheetDefaults.ContainerColor
+    LaunchedEffect(collection.id) { onPresented() }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        modifier = Modifier.fillMaxHeight(0.96f),
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = sheetColor,
+        dragHandle = { BottomSheetDefaults.DragHandle() }
+    ) {
+            val dark = isSystemInDarkTheme()
+            val colors = MaterialTheme.colorScheme
+            val background = sheetColor
+            var columns by rememberSaveable(collection.id) { mutableIntStateOf(preferences.getInt("columns_${collection.id}", 3).coerceIn(2, 4)) }
+            val animatedColumns = animateFloatAsState(columns.toFloat(), tween(320, easing = FastOutSlowInEasing), label = "Collection cover resize")
+            val haptics = LocalHapticFeedback.current
+            val updateColumns: (Int) -> Unit = { requested ->
+                val next = requested.coerceIn(2, 4)
+                if (next != columns) {
+                    columns = next
+                    preferences.edit().putInt("columns_${collection.id}", next).apply()
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+            }
+            val latestColumns by rememberUpdatedState(columns)
+            val latestUpdateColumns by rememberUpdatedState(updateColumns)
+            var detailId by remember { mutableStateOf<Long?>(null) }
+            var actionTarget by remember { mutableStateOf<Comic?>(null) }
+            var action by remember { mutableStateOf("") }
+            var comicRename by remember { mutableStateOf("") }
+            val completed = collection.comics.count { it.isFinished }
+            val reading = collection.comics.filter { !it.isFinished && it.lastReadPage > 0 }
+            val resume = reading.maxByOrNull { it.dateLastOpened ?: 0L }
+            Surface(modifier = Modifier.fillMaxSize(), color = background) {
+                LazyVerticalGrid(columns = GridCells.Fixed(columns), state = gridState,
+                    modifier = Modifier.fillMaxSize().navigationBarsPadding().pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            var zoom = 1f
+                            var multiTouch = false
+                            var changed = false
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.changes.count { it.pressed } >= 2) {
+                                    multiTouch = true
+                                    zoom *= event.calculateZoom()
+                                    if (!changed && (zoom > 1.20f || zoom < 0.83f)) {
+                                        latestUpdateColumns(latestColumns + if (zoom > 1.20f) -1 else 1)
+                                        changed = true
+                                    }
+                                }
+                                if (multiTouch) event.changes.forEach { it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }, contentPadding = PaddingValues(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Column {
+                            val shape = RoundedCornerShape(20.dp)
+                            Box(Modifier.fillMaxWidth().clip(shape).background(colors.surface)) {
+                                AsyncImage(model = collection.coverComic?.coverPagePath, contentDescription = null,
+                                    contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize().blur(36.dp))
+                                Box(Modifier.matchParentSize().background(Brush.linearGradient(listOf(background.copy(alpha = if (dark) .72f else .83f), background.copy(alpha = .96f)))))
+                                Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    AsyncImage(model = collection.coverComic?.coverPagePath, contentDescription = "Collection cover", contentScale = ContentScale.Crop,
+                                        modifier = Modifier.width(100.dp).aspectRatio(2f / 3f).shadow(5.dp, RoundedCornerShape(9.dp)).clip(RoundedCornerShape(9.dp)))
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        Text("COLLECTION", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                                        Text(collection.name, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text("${collection.comics.size} comics · ${reading.size} in progress", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                        Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.onSurface.copy(alpha = .15f))) {
+                                            Box(Modifier.fillMaxWidth(if (collection.comics.isEmpty()) 0f else completed.toFloat()/collection.comics.size).fillMaxHeight().background(colors.primary))
+                                        }
+                                        Text("$completed of ${collection.comics.size} completed", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                                        if (resume != null) {
+                                            val opening = rememberComicOpeningSource(resume)
+                                            Button(modifier = Modifier.liquidAction(depth = false, haptic = false), colors = ButtonDefaults.buttonColors(containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.primary else Color(0xFF315DAB), contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onPrimary else Color.White), onClick = { opening.open { onComicClick(resume) } }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                                                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Continue reading", style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(16.dp))
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("All comics", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+
+                            }
+                        }
+                    }
+                    if (collection.comics.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Text("This collection is empty", modifier = Modifier.padding(24.dp)) }
+                            gridItems(collection.comics, key = { it.id }) { comic ->
+                                val opening = rememberComicOpeningSource(comic)
+                                val shape = RoundedCornerShape(12.dp)
+                                val interaction = remember { MutableInteractionSource() }
+                                val pressed by interaction.collectIsPressedAsState()
+                                val pressScale by animateFloatAsState(if (pressed) .97f else 1f, androidx.compose.animation.core.spring(), label = "Comic press")
+                                Box(Modifier.animateItemPlacement(tween(320, easing = FastOutSlowInEasing))
+                                    .graphicsLayer { val scale = columns / animatedColumns.value; scaleX = scale; scaleY = scale; transformOrigin = TransformOrigin(0f, 0f) }
+                                    .fillMaxWidth().aspectRatio(2f / 3f).graphicsLayer { scaleX = pressScale; scaleY = pressScale }.clip(shape)
+                                    .combinedClickable(interactionSource = interaction, indication = androidx.compose.foundation.LocalIndication.current, onClick = { opening.open { onComicClick(comic) } }, onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); detailId = comic.id })) {
+                                    AsyncImage(model = comic.coverPagePath, contentDescription = comic.title,
+                                        contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().then(opening.modifier),
+                                        colorFilter = if (comic.isFinished) ColorFilter.colorMatrix(
+                                            ColorMatrix().apply { setToSaturation(0f) }) else null)
+                                    if (comic.isFinished) {
+                                        Icon(Icons.Default.CheckCircle, contentDescription = "Finished",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).size(26.dp)
+                                                .background(MaterialTheme.colorScheme.surface, CircleShape))
+                                    } else if (comic.pageCount > 1 && comic.lastReadPage > 0) {
+                                        val progress = (comic.lastReadPage.coerceIn(0, comic.pageCount - 1) + 1).toFloat() / comic.pageCount
+                                        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(4.dp)
+                                            .background(Color.Black.copy(alpha = 0.65f))) {
+                                            Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
+                                        }
+                                    }
+                                }
+                            }
+                }
+            }
+            collection.comics.firstOrNull { it.id == detailId }?.let { comic ->
+                fun requestAction(next: String) {
+                    detailId = null
+                    actionTarget = comic
+                    action = next
+                    comicRename = comic.title
+                }
+                ComicDetailsSheet(
+                    comic = comic,
+                    inContinueReading = libraryState.currentlyReading.any { it.id == comic.id },
+                    onDismiss = { detailId = null },
+                    onRead = { detailId = null; onComicClick(comic) },
+                    onFavorite = { libraryViewModel.toggleFavorite(comic) },
+                    onRename = { requestAction("Rename comic") },
+                    onFinish = { requestAction("Mark as finished") },
+                    onRemoveFromContinue = { requestAction("Remove from Continue Reading") },
+                    onDelete = { requestAction("Remove from library") }
+                )
+            }
+            actionTarget?.let { comic ->
+                AlertDialog(
+                    onDismissRequest = { actionTarget = null },
+                    title = { Text(action) },
+                    text = {
+                        if (action == "Rename comic") {
+                            OutlinedTextField(value = comicRename, onValueChange = { comicRename = it }, singleLine = true, label = { Text("Comic title") })
+                        } else {
+                            Text(when (action) {
+                                "Remove from library" -> "Remove ${comic.title} from your library and all collections?"
+                                "Mark as finished" -> "Mark ${comic.title} as finished?"
+                                else -> "Remove ${comic.title} from Continue Reading?"
+                            })
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(enabled = action != "Rename comic" || comicRename.isNotBlank(), onClick = {
+                            when (action) {
+                                "Rename comic" -> libraryViewModel.renameComic(comic, comicRename.trim())
+                                "Mark as finished" -> libraryViewModel.markFinished(listOf(comic))
+                                "Remove from Continue Reading" -> libraryViewModel.removeFromContinueReading(listOf(comic))
+                                "Remove from library" -> libraryViewModel.deleteComics(listOf(comic))
+                            }
+                            actionTarget = null
+                        }) { Text(if (action == "Rename comic") "Save" else "Confirm") }
+                    },
+                    dismissButton = { TextButton(onClick = { actionTarget = null }) { Text("Cancel") } }
+                )
+            }
+            libraryState.errorMessage?.let { message ->
+                AlertDialog(onDismissRequest = { libraryViewModel.dismissError() }, title = { Text("Comic update failed") }, text = { Text(message) }, confirmButton = { TextButton(onClick = { libraryViewModel.dismissError() }) { Text("OK") } })
+            }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CollectionCarouselSheet(
+    collection: ComicCollection,
+    skipEnterAnimation: Boolean,
+    initialSelectedComicId: Long?,
+    onPresented: () -> Unit,
+    onFocusedComicChanged: (Long) -> Unit,
+    onDismiss: () -> Unit,
+    onComicClick: (Comic) -> Unit,
+    onGridMode: () -> Unit
 ) {
     val sheetShape = RoundedCornerShape(
         topStart = 28.dp,
@@ -1311,6 +1630,7 @@ private fun CollectionCarouselSheet(
                             ::dismissWithAnimation,
                         onComicClick =
                             onComicClick,
+                        onGridMode = onGridMode,
                         revealProgress =
                             sheetProgress.value,
                         modifier =
@@ -1408,6 +1728,7 @@ private fun CollectionCarouselSheetContent(
     onDismiss: () -> Unit,
     onComicClick: (Comic) -> Unit,
     revealProgress: Float,
+    onGridMode: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     /*
@@ -1612,6 +1933,7 @@ private fun CollectionCarouselSheetContent(
             CarouselSheetHeader(
                 collection = collection,
                 onDismiss = onDismiss,
+                onGridMode = onGridMode,
                 revealProgress = revealProgress
             )
 
@@ -2276,6 +2598,7 @@ private fun CarouselBlurredBackground(
 private fun CarouselSheetHeader(
     collection: ComicCollection,
     onDismiss: () -> Unit,
+    onGridMode: () -> Unit,
     revealProgress: Float
 ) {
     val titleAlpha =
@@ -2309,6 +2632,10 @@ private fun CarouselSheetHeader(
                 contentDescription = "Close collection",
                 tint = Color.White
             )
+        }
+
+        TextButton(onClick = onGridMode, modifier = Modifier.align(Alignment.CenterEnd)) {
+            Text("Grid", color = Color.White)
         }
 
         Column(
@@ -2649,13 +2976,11 @@ private fun CreateCollectionSheet(
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true
     )
-    var comicSearchQuery by rememberSaveable {
+    var comicSearchQuery by rememberSaveable(draft.step) {
         mutableStateOf("")
     }
 
-    LaunchedEffect(draft.step) {
-        comicSearchQuery = ""
-    }
+
 
     val selectedComics =
         libraryComics.filter { comic ->
@@ -2683,18 +3008,12 @@ private fun CreateCollectionSheet(
             draft.layoutStyle != null
     }
 
-    val stepLabel = when (draft.step) {
-        CollectionCreationStep.NAME ->
-            "1 of 4 · Name"
-
-        CollectionCreationStep.COMICS ->
-            "2 of 4 · Choose comics"
-
-        CollectionCreationStep.COVER ->
-            "3 of 4 · Choose cover"
-
-        CollectionCreationStep.LAYOUT ->
-            "4 of 4 · Choose layout"
+    val stepIndex = draft.step.ordinal
+    val stepTitle = when (draft.step) {
+        CollectionCreationStep.NAME -> "Name your collection"
+        CollectionCreationStep.COMICS -> "Choose comics"
+        CollectionCreationStep.COVER -> "Choose a cover"
+        CollectionCreationStep.LAYOUT -> "Make it yours"
     }
 
     ModalBottomSheet(
@@ -2719,57 +3038,32 @@ private fun CreateCollectionSheet(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = 8.dp,
-                        end = 16.dp,
-                        bottom = 12.dp
-                    )
-            ) {
-                IconButton(
-                    onClick = onCancel,
-                    enabled = !isSaving,
-                    modifier = Modifier.align(
-                        Alignment.CenterStart
-                    )
-                ) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "Cancel"
-                    )
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("STEP ${stepIndex + 1} OF 4", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onCancel, enabled = !isSaving) {
+                        Icon(Icons.Default.Close, contentDescription = "Cancel creation")
+                    }
                 }
-
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment =
-                        Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        "New collection",
-                        style =
-                            MaterialTheme.typography.titleLarge
-                    )
-                    Text(
-                        stepLabel,
-                        style =
-                            MaterialTheme.typography.labelMedium,
-                        color =
-                            MaterialTheme.colorScheme
-                                .onSurfaceVariant
-                    )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    repeat(4) { index ->
+                        Box(Modifier.weight(1f).height(4.dp).clip(CircleShape).background(
+                            if (index <= stepIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = .13f)))
+                    }
                 }
+                Spacer(Modifier.height(14.dp))
+                Text(stepTitle, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
             }
-
-            HorizontalDivider()
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                when (draft.step) {
+                androidx.compose.animation.Crossfade(targetState = draft.step, animationSpec = tween(180), label = "Creation step") { step ->
+                when (step) {
                     CollectionCreationStep.NAME -> {
                         NameCollectionStep(
                             name = draft.name,
@@ -2820,7 +3114,7 @@ private fun CreateCollectionSheet(
                 }
             }
 
-            HorizontalDivider()
+            }
 
             Row(
                 modifier = Modifier
@@ -2856,13 +3150,13 @@ private fun CreateCollectionSheet(
                             CollectionCreationStep.NAME,
                             CollectionCreationStep.COMICS,
                             CollectionCreationStep.COVER ->
-                                "Next"
+                                "Continue"
 
                             CollectionCreationStep.LAYOUT ->
                                 if (isSaving) {
                                     "Creating…"
                                 } else {
-                                    "Create"
+                                    "Create collection"
                                 }
                         }
                     )
@@ -2908,14 +3202,9 @@ private fun NameCollectionStep(
             ),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = "Name your collection:",
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(Modifier.height(12.dp))
-
+        Text("Give your comics a place of their own.", style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(16.dp))
         SearchPill(
             query = name,
             onQueryChange = onNameChanged,
@@ -2924,15 +3213,7 @@ private fun NameCollectionStep(
             modifier = Modifier.fillMaxWidth()
         )
 
-        Spacer(Modifier.height(12.dp))
 
-        Text(
-            text = "Give this collection a name.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth()
-        )
     }
 }
 
@@ -2947,21 +3228,13 @@ private fun ChooseComicsStep(
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxSize()) {
-        TopSearchBar(
-            title = "Comics",
-            query = query,
-            onQueryChange = onQueryChange,
-            placeholder = "Search by title or series"
-        )
-
-        Text(
-            text = "${selectedIds.size} selected",
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(
-                horizontal = 16.dp,
-                vertical = 8.dp
-            )
-        )
+        CreationSearch(query, onQueryChange, "Search by title or series") {
+            Text("${selectedIds.size} selected", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            val allVisibleSelected = comics.isNotEmpty() && comics.all { it.id in selectedIds }
+            TextButton(onClick = {
+                comics.filter { (it.id in selectedIds) == allVisibleSelected }.forEach { onToggleComic(it.id) }
+            }, enabled = comics.isNotEmpty()) { Text(if (allVisibleSelected) "Clear shown" else "Select shown") }
+        }
 
         when {
             totalComicCount == 0 -> {
@@ -2987,7 +3260,7 @@ private fun ChooseComicsStep(
             else -> {
                 LazyVerticalGrid(
                     columns =
-                        GridCells.Adaptive(minSize = 120.dp),
+                        GridCells.Fixed(3),
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
                         start = 12.dp,
@@ -3003,7 +3276,7 @@ private fun ChooseComicsStep(
                         items = comics,
                         key = { comic -> comic.id }
                     ) { comic ->
-                        ComicChoiceCard(
+                        CreationChoiceCard(
                             comic = comic,
                             selected =
                                 comic.id in selectedIds,
@@ -3027,25 +3300,30 @@ private fun ChooseCoverStep(
     query: String,
     onQueryChange: (String) -> Unit,
     onSelectCover: (Long) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    management: Boolean = false,
+    selectedComic: Comic? = null
 ) {
     Column(modifier = modifier.fillMaxSize()) {
-        TopSearchBar(
-            title = "Cover",
-            query = query,
-            onQueryChange = onQueryChange,
-            placeholder = "Search selected comics"
-        )
-
-        Text(
-            "Pick the comic that represents this collection.",
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(
-                horizontal = 16.dp,
-                vertical = 8.dp
-            )
-        )
-
+        CreationSearch(query, onQueryChange, "Search selected comics") {
+            if (management) Spacer(Modifier.weight(1f)) else Text("Pick the cover that represents your collection.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        }
+        (selectedComic ?: comics.firstOrNull { it.id == coverComicId })?.let { comic ->
+            if (management) {
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                    AsyncImage(model = comic.coverPagePath, contentDescription = "Selected cover", contentScale = ContentScale.Crop, modifier = Modifier.width((maxWidth - 20.dp) / 3).aspectRatio(2f / 3f).clip(RoundedCornerShape(12.dp)))
+                }
+            } else {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                AsyncImage(model = comic.coverPagePath, contentDescription = comic.title, contentScale = ContentScale.Crop,
+                    modifier = Modifier.width(58.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)))
+                Column(Modifier.padding(start = 12.dp).weight(1f)) {
+                    Text("Selected cover", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(comic.title.replace('_', ' '), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        }
         if (comics.isEmpty() && totalComicCount > 0) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -3058,7 +3336,7 @@ private fun ChooseCoverStep(
         } else {
             LazyVerticalGrid(
                 columns =
-                    GridCells.Adaptive(minSize = 120.dp),
+                    GridCells.Fixed(3),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 12.dp,
@@ -3074,7 +3352,7 @@ private fun ChooseCoverStep(
                     items = comics,
                     key = { comic -> comic.id }
                 ) { comic ->
-                    ComicChoiceCard(
+                    CreationChoiceCard(
                         comic = comic,
                         selected =
                             comic.id == coverComicId,
@@ -3096,7 +3374,8 @@ private fun ChooseLayoutStep(
     coverComicId: Long?,
     selectedLayout: CollectionLayoutStyle?,
     onSelectLayout: (CollectionLayoutStyle) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    management: Boolean = false
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -3108,9 +3387,9 @@ private fun ChooseLayoutStep(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        if (!management) item {
             Text(
-                text = "Choose how this collection appears",
+                text = "Choose your display style",
                 style = MaterialTheme.typography.titleMedium
             )
             Spacer(Modifier.height(4.dp))
@@ -3137,12 +3416,13 @@ private fun ChooseLayoutStep(
 
             Card(
                 shape = shape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .55f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
                         if (selected) {
                             Modifier.border(
-                                width = 3.dp,
+                                width = 2.dp,
                                 color = MaterialTheme.colorScheme.primary,
                                 shape = shape
                             )
@@ -3297,6 +3577,227 @@ private fun ComicChoiceCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(8.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun CreationSearch(query: String, onQueryChange: (String) -> Unit, placeholder: String, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        content()
+        IconButton(onClick = { expanded = !expanded; if (!expanded) onQueryChange("") }) {
+            Icon(if (expanded) Icons.Default.Close else Icons.Default.Search, contentDescription = if (expanded) "Close search" else "Search")
+        }
+    }
+    if (expanded) SearchPill(query = query, onQueryChange = onQueryChange, placeholder = placeholder,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+}
+
+@Composable
+private fun CreationChoiceCard(comic: Comic, selected: Boolean, useRadioButton: Boolean, onClick: () -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(12.dp)
+    Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(shape)
+        .clickable { haptics.performHapticFeedback(HapticFeedbackType.LongPress); onClick() }
+        .then(if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)) {
+        AsyncImage(model = comic.coverPagePath, contentDescription = comic.title, contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize())
+        Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(23.dp).background(
+            if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = .55f), CircleShape), contentAlignment = Alignment.Center) {
+            if (selected) Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(19.dp))
+            else Box(Modifier.size(13.dp).border(1.5.dp, Color.White, CircleShape))
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun CollectionManagementSheet(
+    collection: ComicCollection, library: List<Comic>, saving: Boolean,
+    onSave: (String, List<Long>, Long?, CollectionLayoutStyle, (String) -> Unit) -> Unit,
+    onDelete: () -> Unit, onDismiss: () -> Unit
+) {
+    var name by remember(collection.id) { mutableStateOf(collection.name) }
+    var ids by remember(collection.id) { mutableStateOf(collection.comics.map { it.id }) }
+    var cover by remember(collection.id) { mutableStateOf(collection.coverComic?.id) }
+    var style by remember(collection.id) { mutableStateOf(collection.layoutStyle) }
+    var page by remember { mutableStateOf(0) }
+    var query by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val comics = ids.mapNotNull { id -> library.firstOrNull { it.id == id } ?: collection.comics.firstOrNull { it.id == id } }
+    val changed = name != collection.name || ids != collection.comics.map { it.id } || cover != collection.coverComic?.id || style != collection.layoutStyle
+    // Let Material3 own dismissal. Never leave a hidden modal mounted.
+    val latestSaving = rememberUpdatedState(saving)
+    val confirm = remember {
+        { value: SheetValue -> value != SheetValue.Hidden || !latestSaving.value }
+    }
+    val sheet = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = confirm
+    )
+    ModalBottomSheet(onDismissRequest = { if (!saving) onDismiss() },
+        properties = androidx.compose.material3.ModalBottomSheetProperties(
+            securePolicy = androidx.compose.ui.window.SecureFlagPolicy.Inherit,
+            isFocusable = true,
+            shouldDismissOnBackPress = false
+        ),
+        sheetState = sheet,
+        containerColor = BottomSheetDefaults.ContainerColor,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        modifier = if (page >= 2) Modifier.fillMaxHeight(.94f) else Modifier.fillMaxWidth()) {
+        // Intercept system back on the modal's own window, not the activity.
+        // Keep sheet dismissal and its animation independent of internal navigation.
+        val backView = LocalView.current
+        val returnToDetails by rememberUpdatedState<() -> Unit>({
+            if (!saving && page != 0) { page = 0; query = "" }
+        })
+        if (Build.VERSION.SDK_INT >= 33) {
+            DisposableEffect(backView) {
+                val dispatcher = backView.findOnBackInvokedDispatcher()
+                val callback = OnBackInvokedCallback { returnToDetails() }
+                dispatcher?.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+                onDispose { dispatcher?.unregisterOnBackInvokedCallback(callback) }
+            }
+        } else {
+            BackHandler(enabled = true) { returnToDetails() }
+        }
+        val colors = MaterialTheme.colorScheme
+        val dark = isSystemInDarkTheme()
+        val shape = RoundedCornerShape(20.dp)
+        val compact = page < 2
+        Column(Modifier.fillMaxWidth().then(if (compact) Modifier else Modifier.fillMaxHeight())
+            .navigationBarsPadding().imePadding().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+            Text(listOf("Collection details", "Rename collection", "Add or remove comics", "Change featured cover", "Change display style", "Rearrange comics")[page],
+                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(16.dp))
+            Box(Modifier.then(if (compact) Modifier.weight(1f, fill = false) else Modifier.weight(1f)).fillMaxWidth()) {
+                when (page) {
+                    0 -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        Row(Modifier.fillMaxWidth().clip(shape)
+                            .then(if (dark) Modifier.background(comicReaderDockShade()) else Modifier.background(
+                                Brush.linearGradient(listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE)))))
+                            .border(1.dp, colors.outlineVariant.copy(alpha = .5f), shape).padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            AsyncImage(model = comics.firstOrNull { it.id == cover }?.coverPagePath, contentDescription = name,
+                                contentScale = ContentScale.Fit, modifier = Modifier.width(96.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(10.dp)))
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.height(6.dp))
+                                Text("${ids.size} comics · ${comics.count { !it.isFinished && it.lastReadPage > 0 }} in progress", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                Spacer(Modifier.height(6.dp))
+                                Text("${comics.count { it.isFinished }} of ${ids.size} completed", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        repeat(5) { index ->
+                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !saving) { page = index + 1; query = "" }
+                                .heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(listOf(Icons.Default.Edit, Icons.Default.LibraryBooks, Icons.Default.Image, Icons.Default.ViewQuilt, Icons.Default.Reorder)[index], null, tint = colors.onSurface, modifier = Modifier.size(24.dp))
+                                Spacer(Modifier.width(16.dp))
+                                Text(listOf("Rename collection", "Add or remove comics", "Change featured cover", "Change display style", "Rearrange comics")[index], modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                                Icon(Icons.Default.ChevronRight, null, tint = colors.onSurfaceVariant)
+                            }
+                        }
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !saving, onClick = onDelete)
+                            .heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Delete, null, tint = colors.error, modifier = Modifier.size(24.dp))
+                            Spacer(Modifier.width(16.dp))
+                            Text("Delete collection", color = colors.error, style = MaterialTheme.typography.bodyLarge)
+                        }
+                        Text("Your comics will stay in your library.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 52.dp))
+                    }
+                    1 -> OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text("Collection name") }, modifier = Modifier.fillMaxWidth())
+                    2 -> ChooseComicsStep(library.filterByCollectionQuery(query), library.size, ids.toSet(), query, { query = it }, { id ->
+                        ids = if (id in ids) ids - id else ids + id
+                        if (cover == null || ids.none { it == cover }) cover = ids.firstOrNull()
+                    })
+                    3 -> ChooseCoverStep(comics.filterByCollectionQuery(query), comics.size, cover, query, { query = it }, { cover = it }, management = true, selectedComic = comics.firstOrNull { it.id == cover })
+                    4 -> ChooseLayoutStep(name, comics, cover, style, { style = it }, management = true)
+                    5 -> ManagementReorderList(comics, ids) { ids = it }
+                }
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Button(onClick = { if (page != 0) { page = 0; query = "" } else { error = null; onSave(name, ids, cover, style) { error = it } } }, enabled = !saving && (page != 0 || (changed && name.isNotBlank())), modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp), shape = RoundedCornerShape(50)) { Text(if (saving) "Saving…" else if (page != 0) "Done" else "Save changes") }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ManagementReorderList(comics: List<Comic>, ids: List<Long>, onOrder: (List<Long>) -> Unit) {
+    val state = rememberLazyListState()
+    val haptics = LocalHapticFeedback.current
+    val latestIds by rememberUpdatedState(ids)
+    val update by rememberUpdatedState(onOrder)
+    var dragged by remember { mutableStateOf<Long?>(null) }
+    var top by remember { mutableFloatStateOf(0f) }
+    var finger by remember { mutableFloatStateOf(0f) }
+    fun moveIfNeeded() {
+        val key = dragged ?: return
+        val current = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key } ?: return
+        val center = top + current.size / 2f
+        val target = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key != key && center >= it.offset && center < it.offset + it.size } ?: return
+        val from = latestIds.indexOf(key)
+        val to = latestIds.indexOf(target.key as? Long ?: return)
+        if (from >= 0 && to >= 0 && from != to) {
+            update(latestIds.toMutableList().apply { add(to, removeAt(from)) })
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+    LaunchedEffect(dragged) {
+        while (dragged != null) {
+            withFrameNanos { }
+            val layout = state.layoutInfo
+            val edge = 72f
+            val speed = when {
+                finger < layout.viewportStartOffset + edge -> -12f
+                finger > layout.viewportEndOffset - edge -> 12f
+                else -> 0f
+            }
+            if (speed != 0f) {
+                state.scrollBy(speed)
+                moveIfNeeded()
+            }
+        }
+    }
+    LazyColumn(state = state, modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+        detectDragGesturesAfterLongPress(
+            onDragStart = { point ->
+                state.layoutInfo.visibleItemsInfo.firstOrNull { point.y >= it.offset && point.y < it.offset + it.size }?.let {
+                    dragged = it.key as? Long
+                    top = it.offset.toFloat()
+                    finger = point.y
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+            },
+            onDragEnd = { dragged = null },
+            onDragCancel = { dragged = null },
+            onDrag = { change, amount ->
+                if (dragged != null) {
+                    change.consume()
+                    top += amount.y
+                    finger += amount.y
+                    moveIfNeeded()
+                }
+            }
+        )
+    }) {
+        items(comics, key = { it.id }) { comic ->
+            val active = dragged == comic.id
+            val offset = if (active) top - (state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == comic.id }?.offset ?: top.toInt()) else 0f
+            Row(Modifier.fillMaxWidth().zIndex(if (active) 2f else 0f)
+                .then(if (active) Modifier.graphicsLayer { translationY = offset } else Modifier.animateItemPlacement(tween(180)))
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (active) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
+                .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                AsyncImage(model = comic.coverPagePath, contentDescription = null, modifier = Modifier.width(42.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(5.dp)), contentScale = ContentScale.Crop)
+                Text("${ids.indexOf(comic.id) + 1}. ${comic.title.replace('_', ' ')}", modifier = Modifier.weight(1f).padding(8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }

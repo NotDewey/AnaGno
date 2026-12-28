@@ -32,7 +32,7 @@ val copyEvaluationPolicy by tasks.registering(Copy::class) {
     into(generatedEvaluationAssets)
     rename { "evaluation-policy.json" }
 }
-tasks.matching { it.name == "preDebugBuild" || it.name == "preBubbleValidationBuild" }
+tasks.matching { it.name == "preBubbleValidationBuild" }
     .configureEach { dependsOn(generateEvaluationIdentity, copyEvaluationPolicy) }
 
 val extractDeepPanelModel by tasks.registering(Sync::class) {
@@ -77,14 +77,16 @@ android {
         release {
             isMinifyEnabled = false
         }
+        create("performance") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".performance"
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }
     }
 
-    // Private evaluation tooling is compiled only into developer variants.
-    sourceSets.getByName("debug") {
-        java.srcDir("src/developerEvaluation/java")
-        manifest.srcFile("src/developerEvaluation/AndroidManifest.xml")
-        assets.srcDir(generatedEvaluationAssets)
-    }
+    // Strict evaluation tooling is compiled only into the isolated validation variant.
     if (providers.gradleProperty("bubbleValidation").orNull == "true") {
         sourceSets.getByName("bubbleValidation") {
             java.srcDir("src/developerEvaluation/java")

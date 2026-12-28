@@ -280,4 +280,20 @@ class CollectionsViewModel @Inject constructor(
     fun dismissError() {
         errorMessage.value = null
     }
+
+    fun updateCollection(collectionId: Long, name: String, ids: List<Long>, coverId: Long?, style: CollectionLayoutStyle, onSuccess: () -> Unit, onFailure: (String) -> Unit) {
+        if (isSaving.value) return
+        isSaving.value = true
+        viewModelScope.launch {
+            try {
+                collectionRepository.updateCollection(collectionId, name, ids, coverId, style)
+                onSuccess()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                onFailure(error.message ?: "Couldn't update collection")
+            } finally { isSaving.value = false }
+        }
+    }
+
 }

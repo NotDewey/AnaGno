@@ -1,14 +1,45 @@
 package com.comicreader.app.ui.library
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import kotlinx.coroutines.flow.collect
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import coil.ImageLoader
+import coil.imageLoader
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+import com.comicreader.app.ui.components.liquidAction
+import com.comicreader.app.ui.navigation.rememberComicOpeningSource
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -35,12 +66,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
@@ -75,6 +108,104 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+// Keep the original rendering path available for same-APK comparisons.
+internal val LocalLibraryGridOptimization = staticCompositionLocalOf { true }
+
+// Keep V3.11 baseline scroll logging available; clipping is always original.
+private const val SCROLL_CLIP_MODE_EXTRA = "anagno_diagnostic_scroll_mode"
+
+private fun Context.scrollClipModeForLaunch(): String? {
+    var current: Context = this
+    while (true) {
+        if (current is Activity) {
+            return current.intent?.getStringExtra(SCROLL_CLIP_MODE_EXTRA)
+        }
+        if (current !is ContextWrapper) return null
+        val next = current.baseContext ?: return null
+        if (next === current) return null
+        current = next
+    }
+}
+
+private object CoverPipelineProbe {
+    private val modeRecorded = AtomicBoolean(false)
+    private val loaderRecorded = AtomicBoolean(false)
+    private val probeCount = AtomicInteger(0)
+
+    fun elapsedMs(): Long =
+        SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+
+    fun log(event: String, details: String = "") {
+        Log.i("AnagnoCoverDiag", "version=3.9 event=$event elapsed_ms=${elapsedMs()} $details")
+    }
+
+    fun recordMode(enabled: Boolean) {
+        if (modeRecorded.compareAndSet(false, true)) {
+            val mode = if (enabled) "optimized" else "baseline"
+            log("mode", "mode=$mode")
+        }
+    }
+
+    // Measure the actual singleton lookup that feeds the first library cover.
+    // Later items still use the same default lookup, without logging.
+    fun loader(context: Context): ImageLoader {
+        if (!loaderRecorded.compareAndSet(false, true)) return context.imageLoader
+        val start = SystemClock.elapsedRealtime()
+        val loader = context.imageLoader
+        log("loader_acquired", "duration_ms=${SystemClock.elapsedRealtime() - start}")
+        return loader
+    }
+
+    // Only the first dozen requests in the startup window are sampled.
+    // No cover paths, titles, URIs or pixel contents are recorded.
+    fun nextProbeId(): Int {
+        if (elapsedMs() > 10_000L) return -1
+        val id = probeCount.incrementAndGet()
+        return if (id <= 12) id else -1
+    }
+}
+
+private class CoverRequestProbe(private val slot: String) {
+    private var id = -2 // -2 = not yet sampled; -1 = skip
+    private var loadingAt = -1L
+    private var finished = false
+
+    private fun beginIfNeeded() {
+        if (id == -2) id = CoverPipelineProbe.nextProbeId()
+    }
+
+    fun loading() {
+        if (finished) return
+        beginIfNeeded()
+        if (id < 0 || loadingAt >= 0) return
+        loadingAt = SystemClock.elapsedRealtime()
+        CoverPipelineProbe.log("cover_loading", "id=$id slot=$slot")
+    }
+
+    fun success(source: String, width: Int, height: Int) {
+        // Keep the exact V3.8 startup milestone.
+        LibraryStartupMetrics.coverReady()
+        if (finished) return
+        finished = true
+        beginIfNeeded()
+        if (id < 0) return
+        val duration = if (loadingAt >= 0) SystemClock.elapsedRealtime() - loadingAt else -1L
+        // Size is drawable intrinsic size, not a claim about source resolution.
+        CoverPipelineProbe.log("cover_success", "id=$id slot=$slot source=$source drawable_w=$width drawable_h=$height loading_to_success_ms=$duration")
+    }
+
+    fun error(type: String) {
+        if (finished) return
+        finished = true
+        beginIfNeeded()
+        if (id >= 0) CoverPipelineProbe.log("cover_error", "id=$id slot=$slot type=$type")
+    }
+}
+
+@Composable
+private fun libraryCoverLoader(): ImageLoader =
+    CoverPipelineProbe.loader(LocalContext.current)
+
 private const val EDIT_NONE = "none"
 private const val EDIT_LIBRARY = "library"
 private const val EDIT_CONTINUE_READING = "continue_reading"
@@ -87,12 +218,21 @@ fun LibraryScreen(
     viewModel: LibraryViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
+    SideEffect {
+        if (state.hasLoadedLibrary) {
+            LibraryStartupMetrics.mark("data_composed", "comics=${state.totalLibraryCount}")
+        }
+    }
     val sortOption by viewModel.sortOption.collectAsState()
     val sortDescending by viewModel.sortDescending.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var editMode by rememberSaveable { mutableStateOf(EDIT_NONE) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var detailsId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var singleActionTarget by remember { mutableStateOf<Comic?>(null) }
+    val detailsComic = state.comics.firstOrNull { it.id == detailsId }
+        ?: state.currentlyReading.firstOrNull { it.id == detailsId }
     var renameTarget by remember { mutableStateOf<Comic?>(null) }
     var renameText by remember { mutableStateOf("") }
     var showDeleteConfirmation by remember { mutableStateOf(false) }
@@ -101,7 +241,71 @@ fun LibraryScreen(
     var showSortSheet by rememberSaveable { mutableStateOf(false) }
 
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
-    var listView by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scrollDiagnosticMode = remember(context) { context.scrollClipModeForLaunch() }
+    LaunchedEffect(viewModel) {
+        // Keep the winning startup policy: no prewarm and immediate indexing.
+        CoverPipelineProbe.recordMode(false)
+        viewModel.startStartupIndexResume(deferred = false)
+    }
+    val layoutPrefs = remember(context) {
+        context.getSharedPreferences("anagno_library_layout", android.content.Context.MODE_PRIVATE)
+    }
+    var listView by rememberSaveable { mutableStateOf(layoutPrefs.getBoolean("list_view", false)) }
+    var gridColumns by rememberSaveable { mutableStateOf(layoutPrefs.getInt("columns", 3).coerceIn(2, 4)) }
+    val animatedColumns = animateFloatAsState(
+        targetValue = gridColumns.toFloat(),
+        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+        label = "Library cover resize"
+    )
+    val gridState = rememberLazyGridState()
+    val optimizeGrid = LocalLibraryGridOptimization.current
+    val scrollDarkTheme = isSystemInDarkTheme()
+    // Log configuration changes only, never per frame. No titles or paths.
+    LaunchedEffect(optimizeGrid, listView, gridColumns, sortOption,
+        sortDescending, scrollDarkTheme, state.hasLoadedLibrary, state.totalLibraryCount,
+        state.totalReadingCount, state.searchQuery.isBlank()) {
+        if (scrollDiagnosticMode == null) return@LaunchedEffect
+        val mode = "baseline"
+        Log.i("AnagnoScrollDiag", "version=3.11 event=config mode=$mode grid=${!listView} columns=$gridColumns sort=${sortOption.name} descending=$sortDescending dark=$scrollDarkTheme loaded=${state.hasLoadedLibrary} comics=${state.totalLibraryCount} reading=${state.totalReadingCount} query_empty=${state.searchQuery.isBlank()}")
+    }
+    // For the scripted test, record only settled positions, not every scroll frame.
+    LaunchedEffect(gridState, state.hasLoadedLibrary, scrollDiagnosticMode) {
+        if (scrollDiagnosticMode != null && state.hasLoadedLibrary) {
+            snapshotFlow {
+                if (gridState.isScrollInProgress || gridState.layoutInfo.totalItemsCount == 0) null
+                else gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+            }.collect { position ->
+                if (position != null) {
+                    Log.i("AnagnoScrollDiag", "version=3.11 event=settled index=${position.first} offset=${position.second}")
+                }
+            }
+        }
+    }
+    // Observe only transitions between identity and an active resize, not every
+    // intermediate scale in composition. The animation value stays in the layer.
+    val resizeLayerNeeded = remember(animatedColumns, gridColumns) {
+        derivedStateOf { animatedColumns.value != gridColumns.toFloat() }
+    }
+    val clipColumns = if (listView) 1 else gridColumns
+    val gridClipShape = if (optimizeGrid) {
+        remember(clipColumns) {
+            ComicGridBottomCurveShape(horizontalPadding = 12.dp, minimumCellWidth = 108.dp, horizontalSpacing = 10.dp, cornerRadius = 12.dp, fixedColumns = clipColumns)
+        }
+    } else {
+        ComicGridBottomCurveShape(horizontalPadding = 12.dp, minimumCellWidth = 108.dp, horizontalSpacing = 10.dp, cornerRadius = 12.dp, fixedColumns = clipColumns)
+    }
+    val haptics = LocalHapticFeedback.current
+    val updateColumns: (Int) -> Unit = { requested ->
+        val next = requested.coerceIn(2, 4)
+        if (next != gridColumns) {
+            gridColumns = next
+            layoutPrefs.edit().putInt("columns", next).apply()
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+    val latestUpdateColumns by rememberUpdatedState(updateColumns)
+    val latestColumns by rememberUpdatedState(gridColumns)
     var menuExpanded by remember { mutableStateOf(false) }
     val searchFocus = remember { FocusRequester() }
 
@@ -109,12 +313,13 @@ fun LibraryScreen(
     val isContinueReadingEditing = editMode == EDIT_CONTINUE_READING
     val isEditing = editMode != EDIT_NONE
 
-    val selectedLibraryComics = state.comics.filter { it.id in selectedIds }
-    val selectedContinueReadingComics = state.currentlyReading.filter { it.id in selectedIds }
+    val selectedLibraryComics = singleActionTarget?.let { listOf(it) } ?: state.comics.filter { it.id in selectedIds }
+    val selectedContinueReadingComics = singleActionTarget?.let { listOf(it) } ?: state.currentlyReading.filter { it.id in selectedIds }
 
     fun leaveEditMode() {
         editMode = EDIT_NONE
         selectedIds = emptySet()
+        singleActionTarget = null
     }
 
     fun enterLibraryEditMode(comicId: Long? = null) {
@@ -134,6 +339,7 @@ fun LibraryScreen(
     val canShowContextualAction =
         !isEditing &&
                 !state.isImporting &&
+                detailsId == null &&
                 renameTarget == null &&
                 !showDeleteConfirmation &&
                 !showRemoveFromContinueConfirmation &&
@@ -234,7 +440,7 @@ fun LibraryScreen(
 
     if (showDeleteConfirmation) {
         AlertDialog(
-            onDismissRequest = { showDeleteConfirmation = false },
+            onDismissRequest = { showDeleteConfirmation = false; singleActionTarget = null },
             title = {
                 Text(if (selectedLibraryComics.size == 1) "Remove comic?" else "Remove comics?")
             },
@@ -255,7 +461,7 @@ fun LibraryScreen(
                 ) { Text("Remove") }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteConfirmation = false }) { Text("Cancel") }
+                TextButton(onClick = { showDeleteConfirmation = false; singleActionTarget = null }) { Text("Cancel") }
             }
         )
     }
@@ -264,7 +470,7 @@ fun LibraryScreen(
         val itemCount = selectedContinueReadingComics.size
 
         AlertDialog(
-            onDismissRequest = { showRemoveFromContinueConfirmation = false },
+            onDismissRequest = { showRemoveFromContinueConfirmation = false; singleActionTarget = null },
             title = { Text("Remove from Continue Reading?") },
             text = {
                 Text(
@@ -286,7 +492,7 @@ fun LibraryScreen(
                 ) { Text("Remove") }
             },
             dismissButton = {
-                TextButton(onClick = { showRemoveFromContinueConfirmation = false }) {
+                TextButton(onClick = { showRemoveFromContinueConfirmation = false; singleActionTarget = null }) {
                     Text("Cancel")
                 }
             }
@@ -297,7 +503,7 @@ fun LibraryScreen(
         val itemCount = selectedContinueReadingComics.size
 
         AlertDialog(
-            onDismissRequest = { showFinishConfirmation = false },
+            onDismissRequest = { showFinishConfirmation = false; singleActionTarget = null },
             title = {
                 Text(if (itemCount == 1) "Mark comic as finished?" else "Mark comics as finished?")
             },
@@ -321,7 +527,37 @@ fun LibraryScreen(
                 ) { Text("Mark finished") }
             },
             dismissButton = {
-                TextButton(onClick = { showFinishConfirmation = false }) { Text("Cancel") }
+                TextButton(onClick = { showFinishConfirmation = false; singleActionTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    detailsComic?.let { comic ->
+        ComicDetailsSheet(
+            comic = comic,
+            inContinueReading = state.currentlyReading.any { it.id == comic.id },
+            onDismiss = { detailsId = null },
+            onRead = { detailsId = null; onComicClick(comic) },
+            onFavorite = { viewModel.toggleFavorite(comic) },
+            onRename = {
+                detailsId = null
+                renameTarget = comic
+                renameText = comic.title
+            },
+            onFinish = {
+                detailsId = null
+                singleActionTarget = comic
+                showFinishConfirmation = true
+            },
+            onRemoveFromContinue = {
+                detailsId = null
+                singleActionTarget = comic
+                showRemoveFromContinueConfirmation = true
+            },
+            onDelete = {
+                detailsId = null
+                singleActionTarget = comic
+                showDeleteConfirmation = true
             }
         )
     }
@@ -462,7 +698,10 @@ fun LibraryScreen(
                 ) {
                     Text("Library", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp),
                         fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    FilledTonalIconButton(onClick = {
+                    FilledTonalIconButton(modifier = Modifier.liquidAction(depth = false), colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB),
+                        contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White
+                    ), onClick = {
                         searchExpanded = !searchExpanded
                         if (!searchExpanded) viewModel.onSearchQueryChanged("")
                     }) { Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
@@ -472,10 +711,28 @@ fun LibraryScreen(
                             Icon(Icons.Default.MoreVert, contentDescription = "Library options")
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            (2..4).forEach { count ->
+                                DropdownMenuItem(
+                                    text = { Text("$count columns" + if (!listView && gridColumns == count) " ✓" else "") },
+                                    onClick = {
+                                        listView = false
+                                        layoutPrefs.edit().putBoolean("list_view", false).apply()
+                                        updateColumns(count)
+                                        menuExpanded = false
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
                             DropdownMenuItem(text = { Text("Manage library") },
                                 enabled = state.comics.isNotEmpty(), onClick = {
                                     menuExpanded = false
                                     enterLibraryEditMode()
+                                })
+                            DropdownMenuItem(text = { Text("Manage Continue Reading") },
+                                enabled = state.currentlyReading.isNotEmpty(), onClick = {
+                                    menuExpanded = false
+                                    editMode = EDIT_CONTINUE_READING
+                                    selectedIds = emptySet()
                                 })
                         }
                     }
@@ -501,14 +758,39 @@ fun LibraryScreen(
                 )
             }
 
-            if (state.totalLibraryCount == 0 && !state.isImporting) {
+            if (!state.hasLoadedLibrary && !state.isImporting) {
+                // Initial shell is already interactive. Do not briefly tell a
+                // returning user that their populated library is empty.
+                Spacer(Modifier.weight(1f))
+            } else if (state.totalLibraryCount == 0 && !state.isImporting) {
                 EmptyLibraryMessage()
             } else {
                 LazyVerticalGrid(
-                    columns = if (listView) GridCells.Fixed(1) else GridCells.Adaptive(minSize = 108.dp),
+                    columns = GridCells.Fixed(if (listView) 1 else gridColumns),
+                    state = gridState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(ComicGridBottomCurveShape(horizontalPadding = 12.dp, minimumCellWidth = 108.dp, horizontalSpacing = 10.dp, cornerRadius = 12.dp)),
+                        .clip(gridClipShape)
+                        .then(if (!listView && !isEditing) Modifier.pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                var zoom = 1f
+                                var multiTouch = false
+                                var changed = false
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    if (event.changes.count { it.pressed } >= 2) {
+                                        multiTouch = true
+                                        zoom *= event.calculateZoom()
+                                        if (!changed && (zoom > 1.20f || zoom < 0.83f)) {
+                                            latestUpdateColumns(latestColumns + if (zoom > 1.20f) -1 else 1)
+                                            changed = true
+                                        }
+                                    }
+                                    if (multiTouch) event.changes.forEach { it.consume() }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        } else Modifier),
                     contentPadding = PaddingValues(
                         start = 12.dp,
                         top = 6.dp,
@@ -545,7 +827,8 @@ fun LibraryScreen(
                                     }
                                 },
                                 onLongPress = { comicId ->
-                                    enterContinueReadingEditMode(comicId)
+                                    if (isContinueReadingEditing) enterContinueReadingEditMode(comicId)
+                                    else detailsId = comicId
                                 }
                             )
                         }
@@ -561,7 +844,7 @@ fun LibraryScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            OutlinedButton(onClick = { showSortSheet = true }) {
+                            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.primary else Color.Black), onClick = { showSortSheet = true }) {
                                 Text(sortOption.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Spacer(Modifier.width(4.dp))
                                 Icon(
@@ -570,7 +853,7 @@ fun LibraryScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            IconButton(onClick = { listView = !listView }) {
+                            IconButton(onClick = { listView = !listView; layoutPrefs.edit().putBoolean("list_view", listView).apply() }) {
                                 Icon(if (listView) Icons.Default.GridView else Icons.Default.ViewList,
                                     contentDescription = if (listView) "Grid view" else "List view")
                             }
@@ -594,12 +877,34 @@ fun LibraryScreen(
                             }
                         }
                     } else {
-                        gridItems(state.comics, key = { it.id }) { comic ->
+                        gridItems(
+                            state.comics,
+                            key = { it.id },
+                            contentType = { if (optimizeGrid && !listView) "comic-grid" else null }
+                        ) { comic ->
+                            val coverModifier = if (listView) Modifier else {
+                                val placement = Modifier.animateItemPlacement(tween(durationMillis = 320, easing = FastOutSlowInEasing))
+                                if (!optimizeGrid || resizeLayerNeeded.value) {
+                                    placement.graphicsLayer {
+                                        val scale = gridColumns / animatedColumns.value
+                                        scaleX = scale
+                                        scaleY = scale
+                                        transformOrigin = TransformOrigin(0f, 0f)
+                                    }
+                                } else {
+                                    placement
+                                }
+                            }
                             ComicGridItem(
+                                modifier = coverModifier,
                                 comic = comic,
                                 listView = listView,
-                                panelProgress = state.panelProgress[comic.id]
-                                    ?: PanelAnalysisProgress(comicId = comic.id),
+                                optimizeGrid = optimizeGrid && !listView,
+                                // This card does not render panel progress. Keep the old
+                                // parameter in baseline mode but avoid the lookup/allocation
+                                // during the optimized grid test.
+                                panelProgress = if (optimizeGrid && !listView) null else
+                                    state.panelProgress[comic.id] ?: PanelAnalysisProgress(comicId = comic.id),
                                 isEditing = isLibraryEditing,
                                 isSelected = comic.id in selectedIds,
                                 enabled = !isContinueReadingEditing,
@@ -611,7 +916,10 @@ fun LibraryScreen(
                                         selectedIds + comic.id
                                     }
                                 },
-                                onLongPress = { enterLibraryEditMode(comic.id) },
+                                onLongPress = {
+                                    if (isLibraryEditing) enterLibraryEditMode(comic.id)
+                                    else detailsId = comic.id
+                                },
                                 onToggleFavorite = { viewModel.toggleFavorite(comic) }
                             )
                         }
@@ -728,6 +1036,16 @@ private fun ContinueReadingCard(
     onToggleSelection: () -> Unit,
     onLongPress: () -> Unit
 ) {
+    val opening = rememberComicOpeningSource(comic)
+    val editInteraction = remember { MutableInteractionSource() }
+    val editPressed by editInteraction.collectIsPressedAsState()
+    val editScale by animateFloatAsState(
+        targetValue = if (editPressed) 0.97f else 1f,
+        animationSpec = androidx.compose.animation.core.spring(),
+        label = "Edit press feedback"
+    )
+    val editHaptics = LocalHapticFeedback.current
+
     val progress = comic.readingProgress()
     val currentPage = if (comic.pageCount > 0) {
         comic.lastReadPage.coerceIn(0, comic.pageCount - 1) + 1
@@ -736,27 +1054,42 @@ private fun ContinueReadingCard(
     }
     val cardShape = RoundedCornerShape(18.dp)
     val coverShape = RoundedCornerShape(12.dp)
-    // Match the navigation dock's glass tint without sampling the scrolling grid.
+    // A light-only satin glass surface; preserve the existing dark dock tint.
     val colors = MaterialTheme.colorScheme
-    val dockShade = if (isSystemInDarkTheme()) {
+    val darkTheme = isSystemInDarkTheme()
+    val dockShade = if (darkTheme) {
         Color.White.copy(alpha = 0.025f).compositeOver(
             colors.surface.copy(alpha = 0.42f).compositeOver(
                 colors.surface.copy(alpha = 0.74f)
             )
         )
     } else {
-        colors.surfaceVariant.copy(alpha = 0.94f)
+        Color.Transparent
     }
+    val lightGlass = Brush.linearGradient(
+        colors = listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE))
+    )
+    val lightRim = Brush.linearGradient(
+        colors = listOf(Color.White.copy(alpha = 0.85f), Color(0xFFD2D3D7))
+    )
 
     Card(
         modifier = modifier
+            .graphicsLayer { scaleX = editScale; scaleY = editScale }
             .heightIn(min = 144.dp)
-            .combinedClickable(
+            .then(
+                if (!darkTheme) Modifier
+                    .shadow(3.dp, cardShape, clip = false)
+                    .background(lightGlass, cardShape)
+                    .border(1.dp, lightRim, cardShape)
+                else Modifier
+            )
+            .combinedClickable(interactionSource = editInteraction, indication = androidx.compose.foundation.LocalIndication.current,
                 enabled = enabled,
                 onClick = {
-                    if (isEditing) onToggleSelection() else onClick()
+                    if (isEditing) onToggleSelection() else opening.open(onClick)
                 },
-                onLongClick = onLongPress
+                onLongClick = { editHaptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() }
             )
             .then(
                 if (isSelected) {
@@ -770,10 +1103,9 @@ private fun ContinueReadingCard(
                 }
             ),
         shape = cardShape,
-        colors = CardDefaults.cardColors(
-            containerColor = dockShade
-        ),
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        colors = if (darkTheme) CardDefaults.cardColors(containerColor = dockShade)
+        else CardDefaults.cardColors(containerColor = Color.Transparent, contentColor = colors.onSurface),
+        border = if (darkTheme) androidx.compose.foundation.BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.5f)) else null
     ) {
         Row(
             modifier = Modifier
@@ -786,12 +1118,22 @@ private fun ContinueReadingCard(
                     .width(76.dp)
                     .aspectRatio(2f / 3f)
             ) {
+                val coverProbe = remember(comic.coverPagePath) { CoverRequestProbe("continue") }
                 AsyncImage(
                     model = comic.coverPagePath,
+                    imageLoader = libraryCoverLoader(),
                     contentDescription = comic.title,
                     contentScale = ContentScale.Crop,
+                    onLoading = { coverProbe.loading() },
+                    onSuccess = { state ->
+                        opening.recordCover(state.result.memoryCacheKey)
+                        val drawable = state.result.drawable
+                        coverProbe.success(state.result.dataSource.name, drawable.intrinsicWidth, drawable.intrinsicHeight)
+                    },
+                    onError = { coverProbe.error(it.result.throwable.javaClass.simpleName) },
                     modifier = Modifier
                         .fillMaxSize()
+                        .then(opening.modifier)
                         .clip(coverShape)
                         .background(MaterialTheme.colorScheme.surface)
                 )
@@ -845,8 +1187,8 @@ private fun ContinueReadingCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!isEditing) {
-                    FilledTonalButton(onClick = onClick, enabled = enabled,
-                        modifier = Modifier.align(Alignment.End),
+                    FilledTonalButton(colors = ButtonDefaults.filledTonalButtonColors(containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB), contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White), onClick = { opening.open(onClick) }, enabled = enabled,
+                        modifier = Modifier.align(Alignment.End).liquidAction(enabled = enabled, depth = false, haptic = false),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
@@ -945,7 +1287,8 @@ private class ComicGridBottomCurveShape(
     private val horizontalPadding: androidx.compose.ui.unit.Dp = 8.dp,
     private val minimumCellWidth: androidx.compose.ui.unit.Dp = 120.dp,
     private val horizontalSpacing: androidx.compose.ui.unit.Dp = 8.dp,
-    private val cornerRadius: androidx.compose.ui.unit.Dp = 16.dp
+    private val cornerRadius: androidx.compose.ui.unit.Dp = 16.dp,
+    private val fixedColumns: Int? = null
 ) : Shape {
 
     override fun createOutline(
@@ -983,7 +1326,7 @@ private class ComicGridBottomCurveShape(
                     0f
                 )
 
-        val columnCount =
+        val columnCount = fixedColumns ?:
             max(
                 1,
                 floor(
@@ -1110,9 +1453,11 @@ private fun EmptyLibraryMessage() {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ComicGridItem(
+    modifier: Modifier = Modifier,
     comic: Comic,
-    panelProgress: PanelAnalysisProgress,
+    panelProgress: PanelAnalysisProgress?,
     listView: Boolean = false,
+    optimizeGrid: Boolean = false,
     isEditing: Boolean,
     isSelected: Boolean,
     enabled: Boolean = true,
@@ -1121,13 +1466,31 @@ private fun ComicGridItem(
     onLongPress: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
+    val opening = rememberComicOpeningSource(comic, deferBounds = optimizeGrid)
+    val editInteraction = remember { MutableInteractionSource() }
+    val editPressed by editInteraction.collectIsPressedAsState()
+    val editScale by animateFloatAsState(
+        targetValue = if (editPressed) 0.97f else 1f,
+        animationSpec = androidx.compose.animation.core.spring(),
+        label = "Edit press feedback"
+    )
+    val editHaptics = LocalHapticFeedback.current
+
     if (listView) {
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-            .background(comicReaderDockShade()).combinedClickable(enabled = enabled,
-                onClick = { if (isEditing) onToggleSelection() else onClick() }, onLongClick = onLongPress)
+        Row(modifier.graphicsLayer { scaleX = editScale; scaleY = editScale }.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(comicReaderDockShade()).combinedClickable(interactionSource = editInteraction, indication = androidx.compose.foundation.LocalIndication.current, enabled = enabled,
+                onClick = { if (isEditing) onToggleSelection() else opening.open(onClick) }, onLongClick = { editHaptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() })
             .padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(model = comic.coverPagePath, contentDescription = comic.title,
-                contentScale = ContentScale.Crop, modifier = Modifier.width(56.dp).aspectRatio(2f / 3f)
+            val coverProbe = remember(comic.coverPagePath) { CoverRequestProbe("list") }
+            AsyncImage(model = comic.coverPagePath, imageLoader = libraryCoverLoader(), contentDescription = comic.title,
+                onLoading = { coverProbe.loading() },
+                onSuccess = { state ->
+                    opening.recordCover(state.result.memoryCacheKey)
+                    val drawable = state.result.drawable
+                    coverProbe.success(state.result.dataSource.name, drawable.intrinsicWidth, drawable.intrinsicHeight)
+                },
+                onError = { coverProbe.error(it.result.throwable.javaClass.simpleName) },
+                contentScale = ContentScale.Crop, modifier = Modifier.width(56.dp).aspectRatio(2f / 3f).then(opening.modifier)
                     .clip(RoundedCornerShape(6.dp)))
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Text(comic.title, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -1156,24 +1519,47 @@ private fun ComicGridItem(
             }
         }
 
+    val tileShape = MaterialTheme.shapes.medium
+    // The two original transforms are consecutive and have identical bounds.
+    // Combine the press scale with its existing clip into one graphics layer.
+    val pressAndClip = if (optimizeGrid) {
+        Modifier.graphicsLayer {
+            scaleX = editScale
+            scaleY = editScale
+            shape = tileShape
+            clip = true
+        }
+    } else {
+        Modifier.graphicsLayer { scaleX = editScale; scaleY = editScale }.clip(tileShape)
+    }
     Column(
-        modifier = Modifier
-            .clip(MaterialTheme.shapes.medium)
-            .combinedClickable(
+        modifier = modifier
+            .then(pressAndClip)
+            .combinedClickable(interactionSource = editInteraction, indication = androidx.compose.foundation.LocalIndication.current,
                 enabled = enabled,
-                onClick = { if (isEditing) onToggleSelection() else onClick() },
-                onLongClick = onLongPress
+                onClick = { if (isEditing) onToggleSelection() else opening.open(onClick) },
+                onLongClick = { editHaptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() }
             )
     ) {
         Box {
+            val coverProbe = remember(comic.coverPagePath) { CoverRequestProbe("grid") }
             AsyncImage(
                 model = comic.coverPagePath,
+                imageLoader = libraryCoverLoader(),
                 contentDescription = comic.title,
                 contentScale = ContentScale.Crop,
                 colorFilter = finishedColorFilter,
+                onLoading = { coverProbe.loading() },
+                onSuccess = { state ->
+                    opening.recordCover(state.result.memoryCacheKey)
+                    val drawable = state.result.drawable
+                    coverProbe.success(state.result.dataSource.name, drawable.intrinsicWidth, drawable.intrinsicHeight)
+                },
+                onError = { coverProbe.error(it.result.throwable.javaClass.simpleName) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(2f / 3f)
+                    .then(opening.modifier)
                     .clip(RoundedCornerShape(12.dp))
                     .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                     .then(
@@ -1184,6 +1570,29 @@ private fun ComicGridItem(
                         ) else Modifier
                     )
             )
+            if (!comic.isFinished && !isEditing && comic.pageCount > 1 && comic.lastReadPage > 0) {
+                val progress = comic.readingProgress()
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clip(RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.BottomStart
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .background(Color.Black.copy(alpha = 0.65f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progress)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                    }
+                }
+            }
             if (comic.isFinished) {
                 Icon(
                     imageVector = Icons.Default.CheckCircle,
@@ -1221,5 +1630,87 @@ private fun ComicGridItem(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ComicDetailsSheet(
+    comic: Comic,
+    inContinueReading: Boolean,
+    onDismiss: () -> Unit,
+    onRead: () -> Unit,
+    onFavorite: () -> Unit,
+    onRename: () -> Unit,
+    onFinish: () -> Unit,
+    onRemoveFromContinue: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val opening = rememberComicOpeningSource(comic)
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val shape = RoundedCornerShape(20.dp)
+    val progress = if (comic.isFinished) 1f else if (comic.dateLastOpened == null && comic.lastReadPage == 0) 0f else comic.readingProgress()
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+            Text("Comic details", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth().clip(shape)
+                    .then(if (dark) Modifier.background(comicReaderDockShade()) else Modifier.background(
+                        Brush.linearGradient(listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE)))))
+                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), shape).padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AsyncImage(model = comic.coverPagePath, contentDescription = comic.title,
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { opening.recordCover(it.result.memoryCacheKey) },
+                    modifier = Modifier.width(96.dp).aspectRatio(2f / 3f).then(opening.modifier).clip(RoundedCornerShape(10.dp)))
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(comic.libraryDisplayTitle(), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("${comic.pageCount} pages · ${if (comic.isFinished) "Finished" else if (progress == 0f) "Unread" else "${(progress * 100).roundToInt()}% read"}",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape))
+                    Spacer(Modifier.height(10.dp))
+                    FilledTonalButton(colors = ButtonDefaults.filledTonalButtonColors(containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB), contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White), onClick = { opening.open(onRead) }, modifier = Modifier.liquidAction(depth = false, haptic = false)) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (progress == 0f) "Read" else if (comic.isFinished) "Open" else "Resume")
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            ComicDetailsAction(if (comic.isFavorite) "Remove from favorites" else "Add to favorites",
+                if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, onFavorite)
+            ComicDetailsAction("Rename comic", Icons.Default.Edit, onRename)
+            if (!comic.isFinished) ComicDetailsAction("Mark as finished", Icons.Default.CheckCircle, onFinish)
+            if (inContinueReading) ComicDetailsAction("Remove from Continue Reading", Icons.Default.RemoveCircleOutline, onRemoveFromContinue)
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            ComicDetailsAction("Remove from library", Icons.Default.Delete, onDelete, colors.error)
+        }
+    }
+}
+
+@Composable
+private fun ComicDetailsAction(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+    tint: Color = MaterialTheme.colorScheme.onSurface
+) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick)
+        .heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(16.dp))
+        Text(label, color = tint, style = MaterialTheme.typography.bodyLarge)
     }
 }

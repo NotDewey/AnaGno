@@ -1,5 +1,22 @@
 package com.comicreader.app.ui.navigation
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.util.Log
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.animation.EnterTransition
+import androidx.compose.ui.platform.LocalContext
+import com.comicreader.app.ui.library.LocalLibraryGridOptimization
+import com.comicreader.app.data.repository.ComicRepository
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+
+import com.comicreader.app.ui.components.liquidAction
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
@@ -17,9 +34,11 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,6 +65,43 @@ import com.comicreader.app.ui.reader.ReaderScreen
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.haze
+
+// V3.7 compares the library grid with the original 24 dp glass in BOTH modes.
+private const val GRID_MODE_EXTRA = "anagno_diagnostic_grid_mode"
+
+private fun Context.libraryGridOptimizationForLaunch(): Boolean {
+    var current: Context = this
+    while (true) {
+        if (current is Activity) {
+            return current.intent?.getStringExtra(GRID_MODE_EXTRA) != "baseline"
+        }
+        if (current !is ContextWrapper) return true
+        val next = current.baseContext ?: return true
+        if (next === current) return true
+        current = next
+    }
+}
+
+// Resolve the existing singleton lazily, only after an accepted cover tap.
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface ReaderOpeningRepositoryEntryPoint {
+    fun openingRepository(): ComicRepository
+}
+
+private fun Context.openingModeForLaunch(): String? {
+    var current: Context = this
+    while (true) {
+        if (current is Activity) {
+            return current.intent?.getStringExtra("anagno_diagnostic_reader_open_mode")
+                ?.takeIf { it == "baseline" || it == "optimized" }
+        }
+        if (current !is ContextWrapper) return null
+        val next = current.baseContext ?: return null
+        if (next === current) return null
+        current = next
+    }
+}
 
 private object Routes {
     const val LIBRARY =
@@ -92,25 +148,61 @@ fun ComicReaderNavHost(
         currentRoute in
                 Routes.bottomNavRoutes
 
+    val context = LocalContext.current
+    val optimizeLibraryGrid = remember(context) { context.libraryGridOptimizationForLaunch() }
+    val darkTheme = isSystemInDarkTheme()
+    LaunchedEffect(optimizeLibraryGrid, darkTheme) {
+        val mode = if (optimizeLibraryGrid) "optimized" else "baseline"
+        Log.i("AnagnoGridDiag", "version=3.7 mode=$mode radiusDp=24 dark=$darkTheme")
+    }
+
     val hapticView =
         LocalView.current
 
+    val openingMode = remember(context) { context.openingModeForLaunch() }
+    // Host lifetime, not Dialog lifetime. Cancels normally when NavHost leaves composition.
+    val openingScope = rememberCoroutineScope()
+    val appContext = context.applicationContext
+    val opening = remember(hapticView, openingMode, openingScope, appContext, navController) {
+        ComicOpeningController(
+            openingMode,
+            openingScope,
+            loadRefs = { comic ->
+                EntryPointAccessors.fromApplication(
+                    appContext,
+                    ReaderOpeningRepositoryEntryPoint::class.java
+                ).openingRepository().getPageRefs(comic)
+            },
+            onDismissAfterNavigation = { comicId ->
+                val entry = navController.currentBackStackEntry
+                if (entry?.destination?.route == Routes.READER &&
+                    entry.arguments?.getLong("comicId") == comicId
+                ) {
+                    navController.popBackStack()
+                }
+            }
+        ) { AppHaptics.comicOpen(hapticView) }
+    }
     val openComic:
                 (Long) -> Unit =
         remember(
             navController,
-            hapticView
+            hapticView,
+            opening
         ) {
             { comicId ->
-                AppHaptics.comicOpen(
-                    hapticView
-                )
+                if (navController.currentDestination?.route in Routes.bottomNavRoutes) {
+                if (!opening.acceptedHaptic) {
+                    AppHaptics.comicOpen(hapticView)
+                    opening.markNavigationHaptic()
+                }
 
                 navController.navigate(
                     Routes.reader(
                         comicId
                     )
                 )
+                }
             }
         }
 
@@ -140,6 +232,10 @@ fun ComicReaderNavHost(
                         currentRoute
             }
 
+    CompositionLocalProvider(
+        LocalComicOpening provides opening,
+        LocalLibraryGridOptimization provides optimizeLibraryGrid
+    ) {
     ProvideAppLayoutInfo {
             layoutInfo ->
 
@@ -308,9 +404,7 @@ fun ComicReaderNavHost(
                                 RatingsScreen(
                                     onComicClick = {
                                             comic ->
-                                        openComic(
-                                            comic.id
-                                        )
+                                        opening.start(comic, null) { openComic(comic.id) }
                                     }
                                 )
                             }
@@ -319,6 +413,12 @@ fun ComicReaderNavHost(
                         composable(
                             route =
                                 Routes.READER,
+                            // The opening overlay owns the transition; don't
+                            // crossfade the Library a second time underneath it.
+                            enterTransition = {
+                                if (opening.request?.motion?.continuous == true)
+                                    EnterTransition.None else null
+                            },
                             arguments =
                                 listOf(
                                     navArgument(
@@ -329,13 +429,17 @@ fun ComicReaderNavHost(
                                                 .LongType
                                     }
                                 )
-                        ) {
-                            ReaderScreen(
-                                onBack = {
-                                    navController
-                                        .popBackStack()
-                                }
-                            )
+                        ) { entry ->
+                            val handoff = opening.request?.takeIf {
+                                it.comic.id == entry.arguments?.getLong("comicId")
+                            }?.motion?.takeIf { it.continuous }?.handoff
+                            CompositionLocalProvider(LocalReaderOpeningHandoff provides handoff) {
+                                // The animated cover is owned by the overlay only.
+                                // Even after a timeout, never create a second cover.
+                                ReaderScreen(
+                                    onBack = { navController.popBackStack() }
+                                )
+                            }
                         }
                     }
                 }
@@ -364,6 +468,8 @@ fun ComicReaderNavHost(
                 null
             ) {
                 FloatingActionButton(
+                    containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.primaryContainer else Color(0xFF315DAB),
+                    contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onPrimaryContainer else Color.White,
                     onClick =
                         activeContextualDockAction
                             .onClick,
@@ -375,6 +481,7 @@ fun ComicReaderNavHost(
                         .padding(
                             24.dp
                         )
+                        .liquidAction()
                 ) {
                     Icon(
                         imageVector =
@@ -386,5 +493,7 @@ fun ComicReaderNavHost(
                 }
             }
         }
+    }
+    ComicOpeningOverlay(opening)
     }
 }
