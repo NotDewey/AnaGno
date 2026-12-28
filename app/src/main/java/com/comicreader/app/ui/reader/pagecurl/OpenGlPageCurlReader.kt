@@ -33,6 +33,7 @@ import com.comicreader.app.ui.navigation.LocalOpeningPageTarget
 import com.comicreader.app.ui.reader.PageNavigationRequest
 import com.comicreader.app.ui.reader.ReaderPage
 import com.comicreader.app.ui.reader.ReadingDirection
+import com.comicreader.app.data.preferences.PageNavigation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -89,7 +90,8 @@ fun OpenGlPageCurlReader(
     onNavigationConsumed: (Long) -> Unit,
     onPageChanged: (Int) -> Unit,
     onPageNeeded: (Int) -> Unit,
-    onToggleControls: () -> Unit
+    onToggleControls: () -> Unit,
+    pageNavigation: PageNavigation = PageNavigation.SWIPE
 ) {
     val openingTarget = LocalOpeningPageTarget.current
     val context = LocalContext.current
@@ -268,7 +270,8 @@ fun OpenGlPageCurlReader(
                             onPageChanged(targetToken)
                         }
                     },
-                    onMiddleTap = onToggleControls
+                    onMiddleTap = onToggleControls,
+                    tapPageNavigation = pageNavigation == PageNavigation.TAP_EDGES
                 )
 
                 /*

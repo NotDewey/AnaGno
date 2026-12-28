@@ -1,6 +1,5 @@
 package com.comicreader.app.ui.components
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -90,7 +89,7 @@ val bottomNavItems =
             Icons.Outlined.CollectionsBookmark,
             /*
              * Keep the selected state outlined too. The moving selection
-             * pill, darker tint, and icon scale already communicate that the
+             * pill and icon scale already communicate that the
              * tab is active without turning the icon into a heavy solid mass.
              */
             Icons.Outlined.CollectionsBookmark
@@ -822,6 +821,10 @@ private fun BottomNavigationItems(
                             buttonSize
                     ) / 2
 
+        // Match the Library's monochrome controls at full opacity. The
+        // selection pill, icon shape and scale still identify the active tab.
+        val iconColor = MaterialTheme.colorScheme.onSurface
+
         bottomNavItems
             .forEachIndexed {
                     index,
@@ -858,28 +861,6 @@ private fun BottomNavigationItems(
                         ),
                     label =
                         "${item.label} scale"
-                )
-
-                val iconColor by
-                animateColorAsState(
-                    targetValue =
-                        if (
-                            selected
-                        ) {
-                            MaterialTheme
-                                .colorScheme
-                                .onSurface
-                        } else {
-                            MaterialTheme
-                                .colorScheme
-                                .onSurfaceVariant
-                                .copy(
-                                    alpha =
-                                        0.82f
-                                )
-                        },
-                    label =
-                        "${item.label} color"
                 )
 
                 IconButton(
@@ -1169,7 +1150,8 @@ fun ComicReaderNavigationRail(
                                     item.icon
                                 },
                             contentDescription =
-                                item.label
+                                item.label,
+                            tint = MaterialTheme.colorScheme.onSurface
                         )
                     },
                     label =

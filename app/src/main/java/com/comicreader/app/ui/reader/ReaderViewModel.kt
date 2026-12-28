@@ -10,6 +10,9 @@ import com.comicreader.app.data.bubble.BubbleDetector
 import com.comicreader.app.data.bubble.BubbleDetectionContract
 import com.comicreader.app.data.panel.PanelDetector
 import com.comicreader.app.data.preferences.ReaderPreferences
+import com.comicreader.app.data.preferences.GlobalReaderSettings
+import com.comicreader.app.data.preferences.PageNavigation
+import com.comicreader.app.data.preferences.ReaderExperience
 import com.comicreader.app.data.repository.ComicRepository
 import com.comicreader.app.domain.model.Bookmark
 import com.comicreader.app.domain.model.Bubble
@@ -77,7 +80,12 @@ data class ReaderUiState(
     val errorMessage: String? = null,
     val navigationRequest: PageNavigationRequest? = null,
     val showCompletionPrompt: Boolean = false,
-    val showRatingDialog: Boolean = false
+    val showRatingDialog: Boolean = false,
+    // A new session is created whenever the active reading engine changes.
+    // The ViewModel's currentPage, not the previous engine's remembered
+    // position, is authoritative at that boundary.
+    val readerEngineSession: Long = 0L,
+    val globalReaderSettings: GlobalReaderSettings = GlobalReaderSettings()
 )
 
 @HiltViewModel
@@ -276,6 +284,21 @@ class ReaderViewModel @Inject constructor(
             }
     }
 
+    fun onPageChangedFromReader(page: Int, session: Long) {
+        val state = _uiState.value
+        if (session != state.readerEngineSession || page !in state.pages.indices) {
+            Log.d("AnaGnoReaderHandoff", "ignored stale page=$page session=$session active=${state.readerEngineSession}")
+            return
+        }
+        onPageChanged(page)
+    }
+
+    fun consumeNavigationFromReader(requestId: Long, session: Long) {
+        if (session == _uiState.value.readerEngineSession) {
+            consumeNavigationRequest(requestId)
+        }
+    }
+
     fun onPageChanged(page: Int) {
         clearPreviewRequest()
 
@@ -302,19 +325,25 @@ class ReaderViewModel @Inject constructor(
     }
 
     fun toggleReadingMode() {
-        val newMode = if (_uiState.value.readingMode == ReadingMode.HORIZONTAL_PAGES)
+        val state = _uiState.value
+        val newMode = if (state.readingMode == ReadingMode.HORIZONTAL_PAGES)
             ReadingMode.VERTICAL_SCROLL else ReadingMode.HORIZONTAL_PAGES
+        val horizontal = newMode == ReadingMode.HORIZONTAL_PAGES
+        val experience = state.globalReaderSettings.experience
         bubbleLoadJob?.cancel()
-        _uiState.value = _uiState.value.copy(
+        pendingLastBubblePage = null
+        _uiState.value = state.copy(
             readingMode = newMode,
-            pageTurn3dEnabled = false,
-            bubbleZoomEnabled = false,
+            readerEngineSession = state.readerEngineSession + 1L,
+            pageTurn3dEnabled = horizontal && experience == ReaderExperience.PAGE_TURN_3D,
+            bubbleZoomEnabled = horizontal && experience == ReaderExperience.BUBBLE_ZOOM,
             bubbles = emptyList(),
             activeBubbleIndex = 0,
             isDetectingBubbles = false,
             bubbleZoomError = null
         )
         viewModelScope.launch { preferences.saveReadingMode(comicId, newMode) }
+        if (_uiState.value.bubbleZoomEnabled) loadBubblesForPage(state.currentPage)
     }
 
     fun toggleReadingDirection() {
@@ -334,11 +363,17 @@ class ReaderViewModel @Inject constructor(
 
         val enabled =
             !state.pageTurn3dEnabled
+        val nextSession = state.readerEngineSession + 1L
+        Log.d(
+            "AnaGnoReaderHandoff",
+            "switch 3d=$enabled page=${state.currentPage} session=$nextSession"
+        )
 
         if (!enabled) {
             _uiState.value =
                 state.copy(
-                    pageTurn3dEnabled = false
+                    pageTurn3dEnabled = false,
+                    readerEngineSession = nextSession
                 )
             return
         }
@@ -354,6 +389,7 @@ class ReaderViewModel @Inject constructor(
         _uiState.value =
             state.copy(
                 pageTurn3dEnabled = true,
+                readerEngineSession = nextSession,
                 readingMode =
                     ReadingMode.HORIZONTAL_PAGES,
                 bubbleZoomEnabled = false,
@@ -375,6 +411,10 @@ class ReaderViewModel @Inject constructor(
                 ReadingMode.HORIZONTAL_PAGES
             )
         }
+    }
+
+    fun exitBubbleZoomForSession() {
+        if (_uiState.value.bubbleZoomEnabled) toggleBubbleZoom()
     }
 
     fun toggleBubbleZoom() {
@@ -401,6 +441,9 @@ class ReaderViewModel @Inject constructor(
         _uiState.value = state.copy(
             pageTurn3dEnabled = false,
             bubbleZoomEnabled = true,
+            readerEngineSession = if (
+                state.pageTurn3dEnabled || state.readingMode != ReadingMode.HORIZONTAL_PAGES
+            ) state.readerEngineSession + 1L else state.readerEngineSession,
             readingMode = ReadingMode.HORIZONTAL_PAGES,
             bubbles = emptyList(),
             activeBubbleIndex = 0,
@@ -413,7 +456,13 @@ class ReaderViewModel @Inject constructor(
 
     fun nextBubble() {
         val state = _uiState.value
-        if (state.isDetectingBubbles || state.bubbles.isEmpty()) return
+        if (state.isDetectingBubbles) return
+        if (state.bubbles.isEmpty()) {
+            if (state.globalReaderSettings.pageNavigation == PageNavigation.TAP_EDGES &&
+                state.currentPage < state.pages.lastIndex
+            ) jumpToPage(state.currentPage + 1)
+            return
+        }
         if (state.activeBubbleIndex < state.bubbles.lastIndex) {
             _uiState.value = state.copy(activeBubbleIndex = state.activeBubbleIndex + 1)
         } else if (state.currentPage < state.pages.lastIndex) {
@@ -423,7 +472,13 @@ class ReaderViewModel @Inject constructor(
 
     fun previousBubble() {
         val state = _uiState.value
-        if (state.isDetectingBubbles || state.bubbles.isEmpty()) return
+        if (state.isDetectingBubbles) return
+        if (state.bubbles.isEmpty()) {
+            if (state.globalReaderSettings.pageNavigation == PageNavigation.TAP_EDGES &&
+                state.currentPage > 0
+            ) jumpToPage(state.currentPage - 1, selectLastBubble = true)
+            return
+        }
         if (state.activeBubbleIndex > 0) {
             _uiState.value = state.copy(activeBubbleIndex = state.activeBubbleIndex - 1)
         } else if (state.currentPage > 0) {
@@ -1185,21 +1240,38 @@ class ReaderViewModel @Inject constructor(
             openingSession?.mark("page_refs_ready")
             require(refs.isNotEmpty()) { "This comic has no readable pages" }
             val savedMode = preferences.readingMode(comicId).first()
-            val savedDirection = preferences.readingDirection(comicId).first()
+            val globalSettings = preferences.globalSettings.first()
+            // Standard reading retains the comic's horizontal/vertical layout.
+            // Page Curl and Bubble Zoom require the horizontal reader.
+            val actualMode = if (globalSettings.experience == ReaderExperience.STANDARD) {
+                savedMode
+            } else {
+                ReadingMode.HORIZONTAL_PAGES
+            }
 
             val currentPage = loadedComic.lastReadPage.coerceIn(0, refs.lastIndex)
             pageLoadJobs.values.forEach(Job::cancel)
             pageLoadJobs.clear()
             initialPageLoad = null
+            bubbleLoadJob?.cancel()
+            pendingLastBubblePage = null
             _uiState.value = _uiState.value.copy(
                 comic = loadedComic,
                 pages = refs.map(::ReaderPage),
                 currentPage = currentPage,
-                readingMode = savedMode,
-                readingDirection = savedDirection,
+                readingMode = actualMode,
+                readingDirection = globalSettings.readingDirection,
+                pageTurn3dEnabled = globalSettings.experience == ReaderExperience.PAGE_TURN_3D,
+                bubbleZoomEnabled = globalSettings.experience == ReaderExperience.BUBBLE_ZOOM,
+                globalReaderSettings = globalSettings,
+                bubbles = emptyList(),
+                activeBubbleIndex = 0,
+                isDetectingBubbles = false,
+                bubbleZoomError = null,
                 isLoading = false,
                 errorMessage = null,
-                navigationRequest = null
+                navigationRequest = null,
+                readerEngineSession = _uiState.value.readerEngineSession + 1L
             )
             openingSession?.mark("reader_state_ready")
             requestPage(currentPage)

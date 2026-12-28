@@ -83,6 +83,8 @@ internal class PageCurlSurfaceView(
 
     private var onTurnCommitted: ((targetToken: Int, generation: Long) -> Unit)? = null
     private var onMiddleTap: (() -> Unit)? = null
+    private var tapPageNavigation = false
+    private var tapMoved = false
 
     init {
         /*
@@ -197,10 +199,12 @@ internal class PageCurlSurfaceView(
 
     fun setCallbacks(
         onTurnCommitted: (targetToken: Int, generation: Long) -> Unit,
-        onMiddleTap: () -> Unit
+        onMiddleTap: () -> Unit,
+        tapPageNavigation: Boolean = false
     ) {
         this.onTurnCommitted = onTurnCommitted
         this.onMiddleTap = onMiddleTap
+        this.tapPageNavigation = tapPageNavigation
     }
 
     fun setPages(
@@ -301,6 +305,7 @@ internal class PageCurlSurfaceView(
                 downY = event.y
                 dragProgress = 0f
                 touchArmed = true
+                tapMoved = false
                 activeSide = null
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().also {
@@ -318,6 +323,13 @@ internal class PageCurlSurfaceView(
                 velocityTracker?.addMovement(event)
                 val dx = event.x - downX
                 val dy = event.y - downY
+
+                // Tap mode must not start a drag curl or interpret a swipe
+                // that returns to its origin as a tap.
+                if (tapPageNavigation && phase == TurnPhase.IDLE) {
+                    if (abs(dx) + abs(dy) > touchSlop * 1.5f) tapMoved = true
+                    return true
+                }
 
                 if (phase == TurnPhase.IDLE) {
                     if (
@@ -388,6 +400,15 @@ internal class PageCurlSurfaceView(
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (tapPageNavigation) {
+                    if (phase == TurnPhase.IDLE) tapMoved = true
+                    return true
+                }
+                // Preserve the pre-existing multi-touch handling in swipe mode.
+                return super.onTouchEvent(event)
+            }
+
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
                 velocityTracker?.computeCurrentVelocity(1000)
@@ -412,11 +433,22 @@ internal class PageCurlSurfaceView(
                     }
                 } else if (phase == TurnPhase.IDLE && touchArmed) {
                     val moved = abs(event.x - downX) + abs(event.y - downY)
-                    if (moved <= touchSlop * 1.5f) {
+                    if (moved <= touchSlop * 1.5f && !tapMoved) {
                         performClick()
                         val fraction = event.x / width.coerceAtLeast(1)
-                        if (fraction in 0.35f..0.65f) {
+                        if (fraction in 0.25f..0.75f) {
                             onMiddleTap?.invoke()
+                        } else if (tapPageNavigation) {
+                            val side = if (fraction < 0.25f) CurlSide.LEFT_EDGE else CurlSide.RIGHT_EDGE
+                            val targetToken = targetTokenFor(side)
+                            if (appliedPages?.current != null &&
+                                targetToken != null && targetBitmapFor(side) != null
+                            ) {
+                                // Use the exact same generation, texture lock,
+                                // animation and two-frame commit as a swipe.
+                                beginLockedTurn(side, targetToken)
+                                animateCurl(side, 1f, true, activeGeneration)
+                            }
                         }
                     }
                 }

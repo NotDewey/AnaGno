@@ -3,7 +3,10 @@ package com.comicreader.app.ui.library
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.SharedPreferences
+import android.view.HapticFeedbackConstants
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -16,6 +19,8 @@ import com.comicreader.app.ui.components.liquidAction
 import com.comicreader.app.ui.navigation.rememberComicOpeningSource
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -32,6 +37,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -96,8 +102,9 @@ import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.PanelAnalysisProgress
 import com.comicreader.app.ui.components.ContextualDockAction
 import com.comicreader.app.ui.components.SearchPill
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Settings as OutlinedSettings
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.ViewList
@@ -206,6 +213,8 @@ private class CoverRequestProbe(private val slot: String) {
 private fun libraryCoverLoader(): ImageLoader =
     CoverPipelineProbe.loader(LocalContext.current)
 
+enum class LibraryManagementAction { LIBRARY, CONTINUE_READING }
+
 private const val EDIT_NONE = "none"
 private const val EDIT_LIBRARY = "library"
 private const val EDIT_CONTINUE_READING = "continue_reading"
@@ -215,7 +224,10 @@ private const val EDIT_CONTINUE_READING = "continue_reading"
 fun LibraryScreen(
     onComicClick: (Comic) -> Unit,
     onContextualActionChanged: (ContextualDockAction?) -> Unit,
-    viewModel: LibraryViewModel = hiltViewModel()
+    viewModel: LibraryViewModel = hiltViewModel(),
+    onOpenSettings: () -> Unit = {},
+    managementRequest: LibraryManagementAction? = null,
+    onManagementRequestHandled: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     SideEffect {
@@ -253,6 +265,20 @@ fun LibraryScreen(
     }
     var listView by rememberSaveable { mutableStateOf(layoutPrefs.getBoolean("list_view", false)) }
     var gridColumns by rememberSaveable { mutableStateOf(layoutPrefs.getInt("columns", 3).coerceIn(2, 4)) }
+    // Re-read the authoritative layout preferences after returning from Settings.
+    // Also observe writes while the Library is still composed during navigation.
+    DisposableEffect(layoutPrefs) {
+        fun syncLayout() {
+            listView = layoutPrefs.getBoolean("list_view", false)
+            gridColumns = layoutPrefs.getInt("columns", 3).coerceIn(2, 4)
+        }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "list_view" || key == "columns") syncLayout()
+        }
+        layoutPrefs.registerOnSharedPreferenceChangeListener(listener)
+        syncLayout()
+        onDispose { layoutPrefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
     val animatedColumns = animateFloatAsState(
         targetValue = gridColumns.toFloat(),
         animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
@@ -306,7 +332,6 @@ fun LibraryScreen(
     }
     val latestUpdateColumns by rememberUpdatedState(updateColumns)
     val latestColumns by rememberUpdatedState(gridColumns)
-    var menuExpanded by remember { mutableStateOf(false) }
     val searchFocus = remember { FocusRequester() }
 
     val isLibraryEditing = editMode == EDIT_LIBRARY
@@ -330,6 +355,36 @@ fun LibraryScreen(
     fun enterContinueReadingEditMode(comicId: Long) {
         editMode = EDIT_CONTINUE_READING
         selectedIds = setOf(comicId)
+    }
+
+    // Settings returns to this same Library entry to start the existing
+    // bulk selection modes. Wait for the unfiltered library to be ready.
+    LaunchedEffect(
+        managementRequest, state.hasLoadedLibrary, state.searchQuery,
+        state.comics.size, state.currentlyReading.size,
+        state.totalLibraryCount, state.totalReadingCount
+    ) {
+        val request = managementRequest ?: return@LaunchedEffect
+        searchExpanded = false
+        if (state.searchQuery.isNotBlank()) {
+            viewModel.onSearchQueryChanged("")
+            return@LaunchedEffect
+        }
+        if (!state.hasLoadedLibrary) return@LaunchedEffect
+        when (request) {
+            LibraryManagementAction.LIBRARY -> {
+                if (state.comics.size != state.totalLibraryCount) return@LaunchedEffect
+                if (state.comics.isNotEmpty()) enterLibraryEditMode()
+            }
+            LibraryManagementAction.CONTINUE_READING -> {
+                if (state.currentlyReading.size != state.totalReadingCount) return@LaunchedEffect
+                if (state.currentlyReading.isNotEmpty()) {
+                    editMode = EDIT_CONTINUE_READING
+                    selectedIds = emptySet()
+                }
+            }
+        }
+        onManagementRequestHandled()
     }
 
     val importLauncher = rememberLauncherForActivityResult(
@@ -706,36 +761,7 @@ fun LibraryScreen(
                         if (!searchExpanded) viewModel.onSearchQueryChanged("")
                     }) { Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
                         contentDescription = if (searchExpanded) "Close search" else "Search library") }
-                    Box {
-                        IconButton(onClick = { menuExpanded = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Library options")
-                        }
-                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                            (2..4).forEach { count ->
-                                DropdownMenuItem(
-                                    text = { Text("$count columns" + if (!listView && gridColumns == count) " ✓" else "") },
-                                    onClick = {
-                                        listView = false
-                                        layoutPrefs.edit().putBoolean("list_view", false).apply()
-                                        updateColumns(count)
-                                        menuExpanded = false
-                                    }
-                                )
-                            }
-                            HorizontalDivider()
-                            DropdownMenuItem(text = { Text("Manage library") },
-                                enabled = state.comics.isNotEmpty(), onClick = {
-                                    menuExpanded = false
-                                    enterLibraryEditMode()
-                                })
-                            DropdownMenuItem(text = { Text("Manage Continue Reading") },
-                                enabled = state.currentlyReading.isNotEmpty(), onClick = {
-                                    menuExpanded = false
-                                    editMode = EDIT_CONTINUE_READING
-                                    selectedIds = emptySet()
-                                })
-                        }
-                    }
+                    SettingsGearButton(onClick = onOpenSettings)
                 }
                 if (searchExpanded) {
                     SearchPill(query = state.searchQuery, onQueryChange = viewModel::onSearchQueryChanged,
@@ -850,12 +876,14 @@ fun LibraryScreen(
                                 Icon(
                                     Icons.Default.KeyboardArrowDown,
                                     contentDescription = "Sort comics",
+                                    tint = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
                             IconButton(onClick = { listView = !listView; layoutPrefs.edit().putBoolean("list_view", listView).apply() }) {
                                 Icon(if (listView) Icons.Default.GridView else Icons.Default.ViewList,
-                                    contentDescription = if (listView) "Grid view" else "List view")
+                                    contentDescription = if (listView) "Grid view" else "List view",
+                                    tint = MaterialTheme.colorScheme.onSurface)
                             }
                         }
                     }
@@ -925,6 +953,87 @@ fun LibraryScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGearButton(onClick: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val currentOnClick by rememberUpdatedState(onClick)
+    val view = LocalView.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    var opening by remember { mutableStateOf(false) }
+    val rotation = remember { Animatable(0f) }
+    val active = pressed || opening
+    val fillProgress = animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = 125),
+        label = "Settings gear fill"
+    )
+    val background by animateColorAsState(
+        targetValue = if (active) {
+            if (isSystemInDarkTheme()) Color(0xFFA5ABB4) else Color(0xFFB8BDC5)
+        } else Color.Transparent,
+        animationSpec = tween(durationMillis = 125),
+        label = "Settings pressed background"
+    )
+    val gearTint by animateColorAsState(
+        targetValue = if (active) Color.Black else MaterialTheme.colorScheme.onSurface,
+        animationSpec = tween(durationMillis = 125),
+        label = "Settings pressed tint"
+    )
+
+    IconButton(
+        interactionSource = interactionSource,
+        enabled = !opening,
+        onClick = {
+            // Accept one tap, finish the turn, then enter Settings.
+            if (!opening) {
+                opening = true
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                scope.launch {
+                    try {
+                        rotation.animateTo(
+                            targetValue = rotation.value + 90f,
+                            animationSpec = tween(
+                                durationMillis = 275,
+                                easing = FastOutSlowInEasing
+                            )
+                        )
+                        currentOnClick()
+                    } finally {
+                        opening = false
+                    }
+                }
+            }
+        }
+    ) {
+        Box(
+            modifier = Modifier.size(40.dp).background(background, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            // Rotate both variants together and crossfade the fill in on press.
+            Box(
+                modifier = Modifier.size(24.dp)
+                    .graphicsLayer { rotationZ = rotation.value }
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.OutlinedSettings,
+                    contentDescription = "Settings",
+                    tint = gearTint,
+                    modifier = Modifier.matchParentSize()
+                        .graphicsLayer { alpha = 1f - fillProgress.value }
+                )
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = null,
+                    tint = gearTint,
+                    modifier = Modifier.matchParentSize()
+                        .graphicsLayer { alpha = fillProgress.value }
+                )
             }
         }
     }

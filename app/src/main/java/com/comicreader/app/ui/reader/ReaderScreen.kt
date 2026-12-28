@@ -7,6 +7,8 @@ import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.util.Log
 import com.comicreader.app.data.bubble.BubbleDetectionContract
+import com.comicreader.app.data.preferences.PageNavigation
+import com.comicreader.app.data.preferences.ZoomGesture
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -17,6 +19,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -42,7 +45,6 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.ChatBubble
-import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -104,6 +106,7 @@ import com.comicreader.app.ui.reader.pagecurl.OpenGlPageCurlReader
 import java.io.File
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -115,7 +118,6 @@ import kotlin.math.sin
 import kotlin.math.roundToInt
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.material.icons.filled.AutoStories
 
 @OptIn(
     ExperimentalFoundationApi::class,
@@ -241,10 +243,6 @@ fun ReaderScreen(
                 },
             pageTurn3dEnabled =
                 state.pageTurn3dEnabled,
-            bubbleZoomEnabled =
-                state.bubbleZoomEnabled,
-            readingDirection =
-                state.readingDirection,
             reviewPageCount =
                 state.reviewPages.size,
             canEditPanels =
@@ -274,32 +272,6 @@ fun ReaderScreen(
                  */
                 viewModel.openPanelEditor()
             },
-            onTogglePageTurn3d = {
-                val enabling =
-                    !state.pageTurn3dEnabled
-
-                bubbleControlsVisible = false
-
-                if (enabling) {
-                    controlsVisible = false
-                }
-
-                viewModel.togglePageTurn3d()
-            },
-            onToggleBubbleZoom = {
-                val enabling =
-                    !state.bubbleZoomEnabled
-
-                bubbleControlsVisible = false
-
-                if (enabling) {
-                    controlsVisible = false
-                }
-
-                viewModel.toggleBubbleZoom()
-            },
-            onToggleReadingDirection =
-                viewModel::toggleReadingDirection,
             onToggleBookmark = {
                 viewModel.toggleBookmarkForCurrentPage()
                 showReaderSettings = false
@@ -512,10 +484,16 @@ fun ReaderScreen(
                 false
         },
         liveReader = {
+            // Capture the session by value: a late callback from an engine
+            // that was just replaced must not change the new engine's page.
+            val engineSession = state.readerEngineSession
             val openingTarget = remember(openingHandoff, state.currentPage) {
                 openingHandoff?.let { OpeningPageTarget(it, state.currentPage) }
             }
             CompositionLocalProvider(LocalOpeningPageTarget provides openingTarget) {
+            // Keep the key stable during reading; only a new engine session
+            // gets new local pager/GL state initialized from currentPage.
+            key(state.comic?.id, engineSession) {
             when (
                 state.readingMode
             ) {
@@ -538,6 +516,8 @@ fun ReaderScreen(
                             false,
                         readingDirection =
                             state.readingDirection,
+                        pageNavigation = state.globalReaderSettings.pageNavigation,
+                        zoomGesture = state.globalReaderSettings.zoomGesture,
                         pageTurn3dEnabled =
                             state.pageTurn3dEnabled,
                         bubbleZoomEnabled =
@@ -552,10 +532,12 @@ fun ReaderScreen(
                             viewModel::nextBubble,
                         navigationRequest =
                             state.navigationRequest,
-                        onNavigationConsumed =
-                            viewModel::consumeNavigationRequest,
-                        onPageChanged =
-                            viewModel::onPageChanged,
+                        onNavigationConsumed = { requestId ->
+                            viewModel.consumeNavigationFromReader(requestId, engineSession)
+                        },
+                        onPageChanged = { page ->
+                            viewModel.onPageChangedFromReader(page, engineSession)
+                        },
                         onPageNeeded =
                             viewModel::requestPage,
                         onToggleControls = {
@@ -578,12 +560,17 @@ fun ReaderScreen(
                             state.pages,
                         startPage =
                             state.currentPage,
+                        readingDirection = state.readingDirection,
+                        pageNavigation = state.globalReaderSettings.pageNavigation,
+                        zoomGesture = state.globalReaderSettings.zoomGesture,
                         navigationRequest =
                             state.navigationRequest,
-                        onNavigationConsumed =
-                            viewModel::consumeNavigationRequest,
-                        onVisiblePageChanged =
-                            viewModel::onPageChanged,
+                        onNavigationConsumed = { requestId ->
+                            viewModel.consumeNavigationFromReader(requestId, engineSession)
+                        },
+                        onVisiblePageChanged = { page ->
+                            viewModel.onPageChangedFromReader(page, engineSession)
+                        },
                         onPageNeeded =
                             viewModel::requestPage,
                         onToggleControls = {
@@ -592,6 +579,7 @@ fun ReaderScreen(
                         }
                     )
                 }
+            }
             }
             }
         },
@@ -670,7 +658,7 @@ fun ReaderScreen(
                     onClose = {
                         bubbleControlsVisible =
                             false
-                        viewModel.toggleBubbleZoom()
+                        viewModel.exitBubbleZoomForSession()
                     },
                     onSettings = {
                         bubbleControlsVisible =
@@ -729,7 +717,7 @@ private fun BubbleZoomControls(
                     Icon(
                         Icons.Default.Close,
                         contentDescription =
-                            "Turn off Bubble Zoom",
+                            "Exit Bubble Zoom for this reading session",
                         tint = Color.White
                     )
                 }
@@ -1290,8 +1278,6 @@ private fun ComicRatingDialog(
 private fun ReaderSettingsSheet(
     currentPageIsBookmarked: Boolean,
     pageTurn3dEnabled: Boolean,
-    bubbleZoomEnabled: Boolean,
-    readingDirection: ReadingDirection,
     reviewPageCount: Int,
     canEditPanels: Boolean,
     isFinished: Boolean,
@@ -1299,9 +1285,6 @@ private fun ReaderSettingsSheet(
     onToggleFinished: () -> Unit,
     onRateComic: () -> Unit,
     onEditPanels: () -> Unit,
-    onTogglePageTurn3d: () -> Unit,
-    onToggleBubbleZoom: () -> Unit,
-    onToggleReadingDirection: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenReviewPages: () -> Unit,
     onDismiss: () -> Unit
@@ -1310,7 +1293,7 @@ private fun ReaderSettingsSheet(
         onDismissRequest = onDismiss
     ) {
         Text(
-            text = "Reader settings",
+            text = "Comic options",
             style = MaterialTheme.typography.titleLarge,
             modifier = Modifier.padding(
                 horizontal = 24.dp,
@@ -1412,106 +1395,6 @@ private fun ReaderSettingsSheet(
                 )
             )
         }
-
-        ListItem(
-            headlineContent = {
-                Text("3D Page Turn")
-            },
-            supportingContent = {
-                Text(
-                    if (bubbleZoomEnabled) {
-                        "Turn pages with a flexible paper animation · turns off Bubble Zoom"
-                    } else {
-                        "Turn pages with a flexible paper animation"
-                    }
-                )
-            },
-            leadingContent = {
-                Icon(
-                    Icons.Default.AutoStories,
-                    contentDescription = null
-                )
-            },
-            trailingContent = {
-                Switch(
-                    checked =
-                        pageTurn3dEnabled,
-                    onCheckedChange = {
-                        onTogglePageTurn3d()
-                    }
-                )
-            },
-            modifier = Modifier.clickable(
-                onClick =
-                    onTogglePageTurn3d
-            )
-        )
-
-        ListItem(
-            headlineContent = {
-                Text("Bubble Zoom")
-            },
-            supportingContent = {
-                Text(
-                    if (pageTurn3dEnabled) {
-                        "Enlarge detected dialogue balloons · turns off 3D Page Turn"
-                    } else {
-                        "Enlarge detected dialogue balloons"
-                    }
-                )
-            },
-            leadingContent = {
-                Icon(
-                    imageVector =
-                        if (bubbleZoomEnabled) {
-                            Icons.Default.ChatBubble
-                        } else {
-                            Icons.Default.ChatBubbleOutline
-                        },
-                    contentDescription = null
-                )
-            },
-            trailingContent = {
-                Switch(
-                    checked =
-                        bubbleZoomEnabled,
-                    onCheckedChange = {
-                        onToggleBubbleZoom()
-                    }
-                )
-            },
-            modifier = Modifier.clickable(
-                onClick =
-                    onToggleBubbleZoom
-            )
-        )
-
-        ListItem(
-            headlineContent = {
-                Text("Reading direction")
-            },
-            supportingContent = {
-                Text(
-                    if (
-                        readingDirection ==
-                        ReadingDirection.LEFT_TO_RIGHT
-                    ) {
-                        "Left to right"
-                    } else {
-                        "Right to left"
-                    }
-                )
-            },
-            leadingContent = {
-                Icon(
-                    Icons.Default.SwapHoriz,
-                    contentDescription = null
-                )
-            },
-            modifier = Modifier.clickable(
-                onClick = onToggleReadingDirection
-            )
-        )
 
         ListItem(
             headlineContent = {
@@ -2310,6 +2193,8 @@ private fun HorizontalPageReader(
     isLandscape: Boolean,
     freeScrollEnabled: Boolean,
     readingDirection: ReadingDirection,
+    pageNavigation: PageNavigation,
+    zoomGesture: ZoomGesture,
     pageTurn3dEnabled: Boolean,
     bubbleZoomEnabled: Boolean,
     bubbles: List<Bubble>,
@@ -2331,6 +2216,8 @@ private fun HorizontalPageReader(
             pages = pages,
             startPage = currentPage,
             readingDirection = readingDirection,
+            pageNavigation = pageNavigation,
+            zoomGesture = zoomGesture,
             navigationRequest = navigationRequest,
             onNavigationConsumed = onNavigationConsumed,
             onPageChanged = onPageChanged,
@@ -2350,6 +2237,7 @@ private fun HorizontalPageReader(
             pages = pages,
             startPage = currentPage,
             readingDirection = readingDirection,
+            pageNavigation = pageNavigation,
             navigationRequest = navigationRequest,
             onNavigationConsumed = onNavigationConsumed,
             onPageChanged = onPageChanged,
@@ -2384,6 +2272,12 @@ private fun HorizontalPageReader(
             spreads.size
         }
 
+    // A restored PagerState can carry an old position even when its
+    // initialPage argument changes. Align it once before it may publish
+    // progress or consume external navigation; never re-align on each turn.
+    val initialSpread = remember(pagerState) { startSpread }
+    var pagerInitialized by remember(pagerState) { mutableStateOf(false) }
+
     val pageTurnDensity =
         LocalDensity.current.density
 
@@ -2393,6 +2287,7 @@ private fun HorizontalPageReader(
     }
 
     fun navigateBy(delta: Int) {
+        if (!pagerInitialized || navigationRequest != null) return
         requestedSpread =
             (requestedSpread + delta)
                 .coerceIn(0, spreads.lastIndex)
@@ -2405,6 +2300,14 @@ private fun HorizontalPageReader(
     }
 
     LaunchedEffect(pagerState) {
+        if (pagerState.currentPage != initialSpread) {
+            pagerState.scrollToPage(initialSpread)
+        }
+        pagerInitialized = true
+        Log.d(
+            "AnaGnoReaderHandoff",
+            "normal pager initialized page=${spreads.getOrNull(pagerState.currentPage)?.firstOrNull()}"
+        )
         snapshotFlow {
             pagerState.currentPage
         }.collect { spreadIndex ->
@@ -2426,7 +2329,8 @@ private fun HorizontalPageReader(
         }
     }
 
-    LaunchedEffect(navigationRequest?.id) {
+    LaunchedEffect(pagerState, pagerInitialized, navigationRequest?.id) {
+        if (!pagerInitialized) return@LaunchedEffect
         val request =
             navigationRequest
                 ?: return@LaunchedEffect
@@ -2458,6 +2362,7 @@ private fun HorizontalPageReader(
 
     HorizontalPager(
         state = pagerState,
+        userScrollEnabled = pagerInitialized && pageNavigation == PageNavigation.SWIPE,
         reverseLayout =
             readingDirection ==
                     ReadingDirection.RIGHT_TO_LEFT,
@@ -2568,7 +2473,7 @@ private fun HorizontalPageReader(
             Row(
                 modifier = Modifier.fillMaxSize()
             ) {
-                displayedPages.forEach { pageIndex ->
+                displayedPages.forEachIndexed { slotIndex, pageIndex ->
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -2576,6 +2481,11 @@ private fun HorizontalPageReader(
                     ) {
                         ZoomablePage(
                             page = pages[pageIndex],
+                            pageNavigation = pageNavigation,
+                            zoomGesture = zoomGesture,
+                            tapZoneIndex = slotIndex,
+                            tapZoneCount = displayedPages.size,
+                            readingDirection = readingDirection,
                             bubbleZoomEnabled =
                                 bubbleZoomEnabled &&
                                         pageIndex ==
@@ -2598,8 +2508,12 @@ private fun HorizontalPageReader(
                             onPageNeeded = {
                                 onPageNeeded(pageIndex)
                             },
-                            onTapLeft = {},
-                            onTapRight = {},
+                            onTapLeft = {
+                                navigateBy(if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) -1 else 1)
+                            },
+                            onTapRight = {
+                                navigateBy(if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) 1 else -1)
+                            },
                             onToggleControls =
                                 onToggleControls
                         )
@@ -2737,6 +2651,8 @@ private fun FreeScrollPageReader(
     pages: List<ReaderPage>,
     startPage: Int,
     readingDirection: ReadingDirection,
+    pageNavigation: PageNavigation,
+    zoomGesture: ZoomGesture,
     navigationRequest: PageNavigationRequest?,
     onNavigationConsumed: (Long) -> Unit,
     onPageChanged: (Int) -> Unit,
@@ -2802,8 +2718,10 @@ private fun FreeScrollPageReader(
         onNavigationConsumed(request.id)
     }
 
+    val scope = rememberCoroutineScope()
     LazyRow(
         state = listState,
+        userScrollEnabled = pageNavigation == PageNavigation.SWIPE,
         reverseLayout =
             readingDirection ==
                     ReadingDirection.RIGHT_TO_LEFT,
@@ -2831,6 +2749,9 @@ private fun FreeScrollPageReader(
             ) {
                 ZoomablePage(
                     page = page,
+                    pageNavigation = pageNavigation,
+                    zoomGesture = zoomGesture,
+                    readingDirection = readingDirection,
                     bubbleZoomEnabled = false,
                     activeBubble = null,
                     onPreviousBubble = {},
@@ -2838,8 +2759,14 @@ private fun FreeScrollPageReader(
                     onPageNeeded = {
                         onPageNeeded(pageIndex)
                     },
-                    onTapLeft = {},
-                    onTapRight = {},
+                    onTapLeft = {
+                        val delta = if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) -1 else 1
+                        scope.launch { listState.animateScrollToItem((pageIndex + delta).coerceIn(pages.indices)) }
+                    },
+                    onTapRight = {
+                        val delta = if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) 1 else -1
+                        scope.launch { listState.animateScrollToItem((pageIndex + delta).coerceIn(pages.indices)) }
+                    },
                     onToggleControls =
                         onToggleControls
                 )
@@ -2852,6 +2779,9 @@ private fun FreeScrollPageReader(
 private fun VerticalScrollReader(
     pages: List<ReaderPage>,
     startPage: Int,
+    readingDirection: ReadingDirection,
+    pageNavigation: PageNavigation,
+    zoomGesture: ZoomGesture,
     navigationRequest: PageNavigationRequest?,
     onNavigationConsumed: (Long) -> Unit,
     onVisiblePageChanged: (Int) -> Unit,
@@ -2878,11 +2808,27 @@ private fun VerticalScrollReader(
         onNavigationConsumed(request.id)
     }
 
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+    val scope = rememberCoroutineScope()
+    LazyColumn(
+        state = listState,
+        userScrollEnabled = pageNavigation == PageNavigation.SWIPE,
+        modifier = Modifier.fillMaxSize()
+    ) {
         items(pages, key = { it.ref.index }) { page ->
             LazyPage(
                 page = page,
+                pageNavigation = pageNavigation,
+                zoomGesture = zoomGesture,
+                readingDirection = readingDirection,
                 onPageNeeded = { onPageNeeded(page.ref.index) },
+                onTapLeft = {
+                    val delta = if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) -1 else 1
+                    scope.launch { listState.animateScrollToItem((page.ref.index + delta).coerceIn(pages.indices)) }
+                },
+                onTapRight = {
+                    val delta = if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) 1 else -1
+                    scope.launch { listState.animateScrollToItem((page.ref.index + delta).coerceIn(pages.indices)) }
+                },
                 onToggleControls = onToggleControls
             )
         }
@@ -2892,19 +2838,27 @@ private fun VerticalScrollReader(
 @Composable
 private fun LazyPage(
     page: ReaderPage,
+    pageNavigation: PageNavigation,
+    zoomGesture: ZoomGesture,
+    readingDirection: ReadingDirection,
     onPageNeeded: () -> Unit,
+    onTapLeft: () -> Unit,
+    onTapRight: () -> Unit,
     onToggleControls: () -> Unit
 ) {
     Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
         ZoomablePage(
             page = page,
+            pageNavigation = pageNavigation,
+            zoomGesture = zoomGesture,
+            readingDirection = readingDirection,
             bubbleZoomEnabled = false,
             activeBubble = null,
             onPreviousBubble = {},
             onNextBubble = {},
             onPageNeeded = onPageNeeded,
-            onTapLeft = {},
-            onTapRight = {},
+            onTapLeft = onTapLeft,
+            onTapRight = onTapRight,
             onToggleControls = onToggleControls
         )
     }
@@ -2913,6 +2867,11 @@ private fun LazyPage(
 @Composable
 private fun ZoomablePage(
     page: ReaderPage,
+    pageNavigation: PageNavigation,
+    zoomGesture: ZoomGesture,
+    readingDirection: ReadingDirection,
+    tapZoneIndex: Int = 0,
+    tapZoneCount: Int = 1,
     bubbleZoomEnabled: Boolean,
     activeBubble: Bubble?,
     onPreviousBubble: () -> Unit,
@@ -2935,18 +2894,46 @@ private fun ZoomablePage(
     val currentOnPreviousBubble by rememberUpdatedState(onPreviousBubble)
     val currentOnNextBubble by rememberUpdatedState(onNextBubble)
 
-    if (page.localPath == null) {
-        if (page.errorMessage != null) {
-            LaunchedEffect(openingTarget) {
-                if (openingTarget != null) {
-                    withFrameNanos { }
-                    withFrameNanos { }
-                    openingTarget.handoff.complete("page_error")
+    fun dispatchTap(localX: Float, width: Int) {
+        val localFraction = localX / width.coerceAtLeast(1)
+        val fraction = (tapZoneIndex + localFraction) / tapZoneCount.coerceAtLeast(1)
+        when {
+            fraction in 0.25f..0.75f -> currentOnToggleControls()
+            bubbleZoomEnabled -> {
+                // Dialogue navigation retains its edge taps; respect RTL.
+                val forward = if (readingDirection == ReadingDirection.LEFT_TO_RIGHT) {
+                    fraction > 0.75f
+                } else {
+                    fraction < 0.25f
                 }
+                if (forward) currentOnNextBubble() else currentOnPreviousBubble()
             }
-            PageError(page.errorMessage, onPageNeeded)
-        } else {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            pageNavigation == PageNavigation.TAP_EDGES -> {
+                if (fraction < 0.25f) currentOnTapLeft() else currentOnTapRight()
+            }
+        }
+    }
+
+    if (page.localPath == null) {
+        Box(
+            Modifier.fillMaxSize().pointerInput(
+                page.ref.index, pageNavigation, bubbleZoomEnabled, readingDirection,
+                tapZoneIndex, tapZoneCount
+            ) {
+                detectTapGestures { tap -> dispatchTap(tap.x, size.width) }
+            },
+            contentAlignment = Alignment.Center
+        ) {
+            if (page.errorMessage != null) {
+                LaunchedEffect(openingTarget) {
+                    if (openingTarget != null) {
+                        withFrameNanos { }
+                        withFrameNanos { }
+                        openingTarget.handoff.complete("page_error")
+                    }
+                }
+                PageError(page.errorMessage, onPageNeeded)
+            } else {
                 CircularProgressIndicator()
             }
         }
@@ -2955,9 +2942,14 @@ private fun ZoomablePage(
 
     var scale by remember(page.ref.index) { mutableStateOf(1f) }
     var offset by remember(page.ref.index) { mutableStateOf(Offset.Zero) }
+    val zoomAnimationScope = rememberCoroutineScope()
+    var zoomAnimationJob by remember(page.ref.index) { mutableStateOf<Job?>(null) }
+    var zoomAnimationTarget by remember(page.ref.index) { mutableStateOf(1f) }
 
     LaunchedEffect(bubbleZoomEnabled) {
         if (bubbleZoomEnabled) {
+            zoomAnimationJob?.cancel()
+            zoomAnimationJob = null
             scale = 1f
             offset = Offset.Zero
         }
@@ -2992,69 +2984,127 @@ private fun ZoomablePage(
         val viewportHeightPx = constraints.maxHeight
 
         val gestureModifier = if (bubbleZoomEnabled) {
-            Modifier.pointerInput(page.ref.index, activeBubble?.pageIndex, activeBubble?.order) {
-                detectTapGestures { tapPosition ->
-                    when {
-                        tapPosition.x <
-                                size.width * 0.35f -> {
-                            currentOnPreviousBubble()
-                        }
-
-                        tapPosition.x >
-                                size.width * 0.65f -> {
-                            currentOnNextBubble()
-                        }
-
-                        else -> {
-                            currentOnToggleControls()
-                        }
-                    }
-                }
+            Modifier.pointerInput(
+                page.ref.index, readingDirection, tapZoneIndex, tapZoneCount
+            ) {
+                detectTapGestures { tap -> dispatchTap(tap.x, size.width) }
             }
         } else {
             Modifier
-                .pointerInput(page.ref.index) {
+                .pointerInput(page.ref.index, zoomGesture) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
+                        var transforming = false
+                        var accumulatedPan = Offset.Zero
                         var pointersRemainDown: Boolean
                         do {
                             val event = awaitPointerEvent()
                             val pressedPointers = event.changes.count { it.pressed }
+                            val pan = if (transforming || scale > 1f || pressedPointers >= 2) {
+                                event.calculatePan()
+                            } else Offset.Zero
 
-                            // At normal scale, leave one-finger movement to the pager/list.
-                            if (pressedPointers >= 2 || scale > 1f) {
-                                val newScale = (scale * event.calculateZoom()).coerceIn(1f, 5f)
+                            // Multi-touch never turns a page. Only PINCH is
+                            // allowed to change scale with two fingers. Keep
+                            // the original immediate pan response in PINCH;
+                            // DOUBLE_TAP needs slop to distinguish tap reset.
+                            if (pressedPointers >= 2 ||
+                                (zoomGesture == ZoomGesture.PINCH && scale > 1f)
+                            ) {
+                                transforming = true
+                            } else if (!transforming && scale > 1f && pressedPointers == 1) {
+                                accumulatedPan += pan
+                                if (accumulatedPan.getDistance() > viewConfiguration.touchSlop) {
+                                    transforming = true
+                                }
+                            }
+
+                            if (transforming) {
+                                // A direct touch gesture takes control from
+                                // the animation at its current position.
+                                if (zoomAnimationJob?.isActive == true) {
+                                    zoomAnimationJob?.cancel()
+                                    zoomAnimationJob = null
+                                }
+                                val pinchActive = zoomGesture == ZoomGesture.PINCH &&
+                                    pressedPointers >= 2
+                                val zoomChange = if (pinchActive) event.calculateZoom() else 1f
+                                val newScale = (scale * zoomChange).coerceIn(1f, 5f)
                                 if (newScale <= 1.01f) {
                                     scale = 1f
                                     offset = Offset.Zero
                                 } else {
-                                    val pan = event.calculatePan()
+                                    val allowedPan = if (pinchActive || pressedPointers == 1) pan else Offset.Zero
                                     val maxX = size.width * (newScale - 1f) / 2f
                                     val maxY = size.height * (newScale - 1f) / 2f
                                     scale = newScale
                                     offset = Offset(
-                                        x = (offset.x + pan.x).coerceIn(-maxX, maxX),
-                                        y = (offset.y + pan.y).coerceIn(-maxY, maxY)
+                                        x = (offset.x + allowedPan.x).coerceIn(-maxX, maxX),
+                                        y = (offset.y + allowedPan.y).coerceIn(-maxY, maxY)
                                     )
                                 }
                                 event.changes.forEach { it.consume() }
                             }
+                            // Do not consume stationary taps when zoomed,
+                            // so double-tap-to-reset can still be detected.
                             pointersRemainDown = event.changes.any { it.pressed }
                         } while (pointersRemainDown)
                     }
                 }
-                .pointerInput(page.ref.index) {
-                    detectTapGestures { tapPosition ->
-                        if (
-                            scale <= 1f &&
-                            tapPosition.x >=
-                            size.width * 0.35f &&
-                            tapPosition.x <=
-                            size.width * 0.65f
-                        ) {
-                            currentOnToggleControls()
+                .pointerInput(
+                    page.ref.index, pageNavigation, zoomGesture, readingDirection,
+                    tapZoneIndex, tapZoneCount
+                ) {
+                    detectTapGestures(
+                        onDoubleTap = if (zoomGesture == ZoomGesture.DOUBLE_TAP) {
+                            { tapPosition ->
+                                // A repeated double tap reverses an in-flight
+                                // transition rather than restarting at 1x.
+                                val wasZooming = zoomAnimationJob?.isActive == true
+                                val zoomed = if (wasZooming) zoomAnimationTarget > 1.01f
+                                    else scale > 1.01f
+                                zoomAnimationJob?.cancel()
+
+                                val initialScale = scale
+                                val initialOffset = offset
+                                val targetScale = if (zoomed) 1f else 1.75f
+                                val targetOffset = if (zoomed) {
+                                    Offset.Zero
+                                } else {
+                                    val center = Offset(size.width / 2f, size.height / 2f)
+                                    val maxX = size.width * (targetScale - 1f) / 2f
+                                    val maxY = size.height * (targetScale - 1f) / 2f
+                                    // Bring the tapped region toward center.
+                                    Offset(
+                                        ((center.x - tapPosition.x) * targetScale).coerceIn(-maxX, maxX),
+                                        ((center.y - tapPosition.y) * targetScale).coerceIn(-maxY, maxY)
+                                    )
+                                }
+
+                                zoomAnimationTarget = targetScale
+                                zoomAnimationJob = zoomAnimationScope.launch {
+                                    // Animate both properties with the same
+                                    // easing so artwork and detail stay aligned.
+                                    animate(
+                                        initialValue = 0f,
+                                        targetValue = 1f,
+                                        animationSpec = tween(
+                                            durationMillis = 240,
+                                            easing = FastOutSlowInEasing
+                                        )
+                                    ) { progress, _ ->
+                                        scale = initialScale + (targetScale - initialScale) * progress
+                                        offset = initialOffset + (targetOffset - initialOffset) * progress
+                                    }
+                                    scale = targetScale
+                                    offset = targetOffset
+                                }
+                            }
+                        } else null,
+                        onTap = { tapPosition ->
+                            if (scale <= 1.01f) dispatchTap(tapPosition.x, size.width)
                         }
-                    }
+                    )
                 }
         }
 

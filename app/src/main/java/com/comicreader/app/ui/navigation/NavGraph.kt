@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -60,8 +62,11 @@ import com.comicreader.app.ui.haptics.AppHaptics
 import com.comicreader.app.ui.layout.AdaptiveContentFrame
 import com.comicreader.app.ui.layout.ProvideAppLayoutInfo
 import com.comicreader.app.ui.library.LibraryScreen
+import com.comicreader.app.ui.library.LibraryManagementAction
+import com.comicreader.app.ui.library.LibraryViewModel
 import com.comicreader.app.ui.ratings.RatingsScreen
 import com.comicreader.app.ui.reader.ReaderScreen
+import com.comicreader.app.ui.settings.SettingsScreen
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.haze
@@ -103,6 +108,8 @@ private fun Context.openingModeForLaunch(): String? {
     }
 }
 
+private const val LIBRARY_MANAGEMENT_REQUEST = "library_management_request"
+
 private object Routes {
     const val LIBRARY =
         "library"
@@ -112,6 +119,7 @@ private object Routes {
         "ratings"
     const val READER =
         "reader/{comicId}"
+    const val SETTINGS = "settings"
 
     fun reader(
         comicId: Long
@@ -365,7 +373,10 @@ fun ComicReaderNavHost(
                     ) {
                         composable(
                             Routes.LIBRARY
-                        ) {
+                        ) { libraryEntry ->
+                            val managementRequest by libraryEntry.savedStateHandle
+                                .getStateFlow<String?>(LIBRARY_MANAGEMENT_REQUEST, null)
+                                .collectAsState()
                             AdaptiveContentFrame {
                                 LibraryScreen(
                                     onComicClick = {
@@ -375,7 +386,41 @@ fun ComicReaderNavHost(
                                         )
                                     },
                                     onContextualActionChanged =
-                                        updateContextualDockAction
+                                        updateContextualDockAction,
+                                    onOpenSettings = {
+                                        if (navController.currentDestination?.route == Routes.LIBRARY) {
+                                            navController.navigate(Routes.SETTINGS) {
+                                                launchSingleTop = true
+                                            }
+                                        }
+                                    },
+                                    managementRequest = LibraryManagementAction.values()
+                                        .firstOrNull { it.name == managementRequest },
+                                    onManagementRequestHandled = {
+                                        libraryEntry.savedStateHandle.set<String?>(LIBRARY_MANAGEMENT_REQUEST, null)
+                                    }
+                                )
+                            }
+                        }
+
+                        composable(Routes.SETTINGS) {
+                            val libraryEntry = remember(navController) {
+                                navController.getBackStackEntry(Routes.LIBRARY)
+                            }
+                            val libraryViewModel: LibraryViewModel = hiltViewModel(libraryEntry)
+                            val libraryState by libraryViewModel.uiState.collectAsState()
+                            fun returnToManage(action: LibraryManagementAction) {
+                                if (navController.currentDestination?.route != Routes.SETTINGS) return
+                                libraryEntry.savedStateHandle[LIBRARY_MANAGEMENT_REQUEST] = action.name
+                                navController.popBackStack()
+                            }
+                            AdaptiveContentFrame {
+                                SettingsScreen(
+                                    onBack = { navController.popBackStack() },
+                                    canManageLibrary = libraryState.totalLibraryCount > 0,
+                                    canManageContinueReading = libraryState.totalReadingCount > 0,
+                                    onManageLibrary = { returnToManage(LibraryManagementAction.LIBRARY) },
+                                    onManageContinueReading = { returnToManage(LibraryManagementAction.CONTINUE_READING) }
                                 )
                             }
                         }
