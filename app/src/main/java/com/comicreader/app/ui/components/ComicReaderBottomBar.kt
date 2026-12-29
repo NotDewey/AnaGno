@@ -43,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Shape
@@ -56,9 +55,6 @@ import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.currentBackStackEntryAsState
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.hazeChild
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
@@ -74,6 +70,8 @@ data class ContextualDockAction(
     val contentDescription: String,
     val onClick: () -> Unit
 )
+
+private const val DOCK_SCALE = 1.15f
 
 val bottomNavItems =
     listOf(
@@ -105,7 +103,6 @@ val bottomNavItems =
 @Composable
 fun ComicReaderBottomBar(
     navController: NavHostController,
-    hazeState: HazeState,
     contextualAction: ContextualDockAction? = null,
     modifier: Modifier = Modifier
 ) {
@@ -244,6 +241,13 @@ fun ComicReaderBottomBar(
         }
     }
 
+    // Match the detached action to the pill's height and corner radius.
+    // The group keeps a fixed height throughout the separation animation.
+    val dockHeight = 58.5.dp * DOCK_SCALE
+    val actionSize = dockHeight
+    val mainY = (actionSize - dockHeight) / 2
+    val dockShape = RoundedCornerShape(24.25.dp * DOCK_SCALE)
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -252,14 +256,14 @@ fun ComicReaderBottomBar(
                 horizontal = 16.dp
             )
             .padding(
-                bottom = 20.dp
+                bottom = 12.dp
             ),
         contentAlignment =
             Alignment.Center
     ) {
         BoxWithConstraints(
             modifier =
-                Modifier.fillMaxWidth()
+                Modifier.fillMaxWidth().height(actionSize)
         ) {
             val progress =
                 separationProgress
@@ -269,36 +273,22 @@ fun ComicReaderBottomBar(
                         1f
                     )
 
-            val dockHeight =
-                68.dp
-
-            val actionSize =
-                68.dp
-
             val actionGap =
-                10.dp
+                10.dp * DOCK_SCALE
 
-            val baseMainWidth =
-                maxWidth *
-                        0.75f
-
-            /*
-             * Most phones can keep the full 75% pill. Very narrow windows
-             * shrink it only enough to preserve the action bubble and gap.
-             */
-            val separatedMainWidth =
-                minOf(
-                    baseMainWidth,
-                    (
-                            maxWidth -
-                                    actionSize -
-                                    actionGap
-                            )
-                        .coerceAtLeast(
-                            maxWidth *
-                                    0.60f
-                        )
-                )
+            // Enlarge the balanced dock proportionally, capping its width
+            // on narrow screens to leave room for the contextual action.
+            val preferredMinWidth = 56.dp * bottomNavItems.size
+            val nominalMainWidth = (maxWidth * 0.65f)
+                .coerceAtLeast(minOf(preferredMinWidth, maxWidth))
+                .coerceAtMost(maxWidth)
+            val preferredSpacing = nominalMainWidth / bottomNavItems.size * DOCK_SCALE
+            val baseMainWidth = (dockHeight + preferredSpacing * (bottomNavItems.size - 1))
+                .coerceAtMost(maxWidth)
+            val separatedMainWidth = minOf(
+                baseMainWidth,
+                (maxWidth - actionSize - actionGap).coerceAtLeast(0.dp)
+            )
 
             val initialMainX =
                 (
@@ -344,7 +334,7 @@ fun ComicReaderBottomBar(
             val initialActionX =
                 initialMainX +
                         baseMainWidth -
-                        50.dp
+                        50.dp * DOCK_SCALE
 
             val finalActionX =
                 finalGroupX +
@@ -404,11 +394,11 @@ fun ComicReaderBottomBar(
 
             val bridgeLeft =
                 mainRight -
-                        11.dp
+                        11.dp * DOCK_SCALE
 
             val bridgeRight =
                 actionX +
-                        11.dp
+                        11.dp * DOCK_SCALE
 
             val bridgeWidth =
                 (
@@ -432,15 +422,15 @@ fun ComicReaderBottomBar(
                                 bridgeLeft,
                             y =
                                 (
-                                        dockHeight -
-                                                28.dp
+                                        actionSize -
+                                                28.dp * DOCK_SCALE
                                         ) / 2
                         )
                         .width(
                             bridgeWidth
                         )
                         .height(
-                            28.dp
+                            28.dp * DOCK_SCALE
                         )
                         .graphicsLayer {
                             alpha =
@@ -452,30 +442,19 @@ fun ComicReaderBottomBar(
                             )
                         )
                         .background(
-                            MaterialTheme
-                                .colorScheme
-                                .surfaceVariant
-                                .copy(
-                                    alpha =
-                                        if (
-                                            isSystemInDarkTheme()
-                                        ) {
-                                            0.72f
-                                        } else {
-                                            0.94f
-                                        }
-                                )
+                            if (isSystemInDarkTheme()) Color(0xFF292A2D)
+                            else comicReaderDockShade().copy(alpha = 0.975f)
                         )
                 )
             }
 
             GlassNavigationSurface(
-                hazeState =
-                    hazeState,
+                // Preserve proportional clearance around the scaled highlight.
+                shape = dockShape,
                 modifier = Modifier
                     .offset(
-                        x =
-                            mainX
+                        x = mainX,
+                        y = mainY
                     )
                     .width(
                         mainWidth
@@ -500,200 +479,53 @@ fun ComicReaderBottomBar(
                     progress >= 0.999f &&
                     activeContextualAction != null &&
                     renderedAction?.route == activeContextualAction.route &&
-                    actionX >= mainRight + 8.dp
+                    actionX >= mainRight + 8.dp * DOCK_SCALE
 
             renderedAction
                 ?.takeIf { actionAlpha > 0f }
                 ?.let { action ->
-                    /*
-                     * Contextual action bubble.
-                     *
-                     * Light mode keeps the original Haze/glass implementation.
-                     *
-                     * On some Samsung devices the detached Haze child can render
-                     * its dark glass body while dropping/occluding the child icon.
-                     * In dark mode we therefore keep the exact same geometry,
-                     * position, alpha and scale animation, but render this ONE
-                     * detached bubble as a normal Compose surface instead of a
-                     * Haze child. The main navigation dock still uses Haze.
-                     */
-                    if (
-                        isSystemInDarkTheme()
+                    // The detached bubble uses the same satin glass as
+                    // Search and Resume, with no backdrop sampling.
+                    GlassNavigationSurface(
+                        accented = true,
+                        shape = dockShape,
+                        modifier = Modifier
+                            .offset(x = actionX)
+                            .size(actionSize)
+                            .then(
+                                if (actionCanReceiveInput) {
+                                    Modifier.liquidAction(depth = false)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .graphicsLayer {
+                                alpha = actionAlpha
+                                scaleX = actionScale
+                                scaleY = actionScale
+                            }
+                            .zIndex(20f)
                     ) {
                         Box(
-                            modifier = Modifier
-                                .offset(
-                                    x =
-                                        actionX
-                                )
-                                .size(
-                                    actionSize
-                                )
-                                .then(
-                                    if (actionCanReceiveInput) {
-                                        Modifier.liquidAction(depth = false)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .graphicsLayer {
-                                    alpha =
-                                        actionAlpha
-                                    scaleX =
-                                        actionScale
-                                    scaleY =
-                                        actionScale
-                                }
-                                .zIndex(
-                                    20f
-                                )
-                                .shadow(
-                                    elevation =
-                                        14.dp,
-                                    shape =
-                                        RoundedCornerShape(
-                                            30.dp
-                                        ),
-                                    clip =
-                                        false,
-                                    ambientColor =
-                                        Color.Black.copy(
-                                            alpha =
-                                                0.16f
-                                        ),
-                                    spotColor =
-                                        Color.Black.copy(
-                                            alpha =
-                                                0.20f
-                                        )
-                                )
-                                .clip(
-                                    RoundedCornerShape(
-                                        30.dp
-                                    )
-                                )
-                                .background(
-                                    MaterialTheme
-                                        .colorScheme
-                                        .surfaceVariant
-                                        .copy(
-                                            alpha =
-                                                0.96f
-                                        )
-                                )
-                                .border(
-                                    width =
-                                        0.75.dp,
-                                    color =
-                                        MaterialTheme
-                                            .colorScheme
-                                            .onSurface
-                                            .copy(
-                                                alpha =
-                                                    0.10f
-                                            ),
-                                    shape =
-                                        RoundedCornerShape(
-                                            30.dp
-                                        )
-                                ),
-                            contentAlignment =
-                                Alignment.Center
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
                         ) {
                             ContextualDockIconButton(
                                 interactive = actionCanReceiveInput,
                                 onClick = { activeContextualAction?.onClick?.invoke() }
                             ) {
                                 Icon(
-                                    imageVector =
-                                        Icons.Default.Add,
-                                    contentDescription =
-                                        action
-                                            .contentDescription,
-                                    tint =
-                                        Color.White,
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = action.contentDescription,
+                                    tint = Color.White,
                                     modifier = Modifier
-                                        .size(
-                                            30.dp
-                                        )
+                                        .size(30.dp * DOCK_SCALE)
                                         .graphicsLayer {
-                                            val iconScale =
-                                                0.76f +
-                                                        actionAlpha *
-                                                        0.24f
-
-                                            scaleX =
-                                                iconScale
-                                            scaleY =
-                                                iconScale
+                                            val iconScale = 0.76f + actionAlpha * 0.24f
+                                            scaleX = iconScale
+                                            scaleY = iconScale
                                         }
                                 )
-                            }
-                        }
-                    } else {
-                        GlassNavigationSurface(
-                            hazeState =
-                                hazeState,
-                            accented =
-                                true,
-                            modifier = Modifier
-                                .offset(
-                                    x =
-                                        actionX
-                                )
-                                .size(
-                                    actionSize
-                                )
-                                .then(
-                                    if (actionCanReceiveInput) {
-                                        Modifier.liquidAction(depth = false)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .graphicsLayer {
-                                    alpha =
-                                        actionAlpha
-                                    scaleX =
-                                        actionScale
-                                    scaleY =
-                                        actionScale
-                                }
-                        ) {
-                            Box(
-                                modifier =
-                                    Modifier.fillMaxSize(),
-                                contentAlignment =
-                                    Alignment.Center
-                            ) {
-                                ContextualDockIconButton(
-                                    interactive = actionCanReceiveInput,
-                                    onClick = { activeContextualAction?.onClick?.invoke() }
-                                ) {
-                                    Icon(
-                                        imageVector =
-                                            Icons.Default.Add,
-                                        contentDescription =
-                                            action
-                                                .contentDescription,
-                                        tint = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onPrimaryContainer else Color.White,
-                                        modifier = Modifier
-                                            .size(
-                                                30.dp
-                                            )
-                                            .graphicsLayer {
-                                                val iconScale =
-                                                    0.76f +
-                                                            actionAlpha *
-                                                            0.24f
-
-                                                scaleX =
-                                                    iconScale
-                                                scaleY =
-                                                    iconScale
-                                            }
-                                    )
-                                }
                             }
                         }
                     }
@@ -711,11 +543,11 @@ private fun ContextualDockIconButton(
     content: @Composable () -> Unit
 ) {
     if (interactive) {
-        IconButton(onClick = onClick, modifier = Modifier.size(58.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(58.dp * DOCK_SCALE)) {
             content()
         }
     } else {
-        Box(modifier = Modifier.size(58.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.size(58.dp * DOCK_SCALE), contentAlignment = Alignment.Center) {
             content()
         }
     }
@@ -730,22 +562,20 @@ private fun BottomNavigationItems(
         modifier =
             Modifier.fillMaxSize()
     ) {
-        val itemWidth =
-            maxWidth /
-                    bottomNavItems.size
+        // Scale the button, highlight and equal margins together.
+        val preferredButtonSize = 56.dp * DOCK_SCALE
+        val sideInset = ((maxHeight - preferredButtonSize) / 2).coerceAtLeast(0.dp)
+        val usableWidth = (maxWidth - sideInset * 2).coerceAtLeast(0.dp)
+        val itemWidth = usableWidth / bottomNavItems.size
 
-        val indicatorSize =
-            46.dp
+        val buttonSize = minOf(preferredButtonSize, itemWidth, maxHeight)
+        val indicatorSize = minOf(46.dp * DOCK_SCALE, buttonSize)
+        val itemSpacing = (usableWidth - buttonSize) / (bottomNavItems.size - 1)
 
         val indicatorOffset by
         animateDpAsState(
             targetValue =
-                itemWidth *
-                        selectedIndex +
-                        (
-                                itemWidth -
-                                        indicatorSize
-                                ) / 2,
+                sideInset + itemSpacing * selectedIndex + (buttonSize - indicatorSize) / 2,
             animationSpec =
                 spring(
                     dampingRatio =
@@ -763,57 +593,28 @@ private fun BottomNavigationItems(
                             indicatorSize
                     ) / 2
 
+        val dark = isSystemInDarkTheme()
+        val indicatorShape = RoundedCornerShape(18.dp * DOCK_SCALE)
+        val indicatorColor = MaterialTheme.colorScheme.onSurface
         Box(
             modifier = Modifier
-                .offset(
-                    x =
-                        indicatorOffset,
-                    y =
-                        indicatorY
-                )
-                .size(
-                    indicatorSize
-                )
-                .clip(
-                    RoundedCornerShape(
-                        18.dp
+                .offset(x = indicatorOffset, y = indicatorY)
+                .size(indicatorSize)
+                .clip(indicatorShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            indicatorColor.copy(alpha = if (dark) 0.18f else 0.055f),
+                            indicatorColor.copy(alpha = if (dark) 0.10f else 0.115f)
+                        )
                     )
                 )
-                .background(
-                    MaterialTheme
-                        .colorScheme
-                        .onSurface
-                        .copy(
-                            alpha =
-                                if (
-                                    isSystemInDarkTheme()
-                                ) {
-                                    0.13f
-                                } else {
-                                    0.08f
-                                }
-                        )
-                )
                 .border(
-                    width =
-                        0.75.dp,
-                    color =
-                        MaterialTheme
-                            .colorScheme
-                            .onSurface
-                            .copy(
-                                alpha =
-                                    0.08f
-                            ),
-                    shape =
-                        RoundedCornerShape(
-                            18.dp
-                        )
+                    width = 0.75.dp * DOCK_SCALE,
+                    brush = glassRim(dark),
+                    shape = indicatorShape
                 )
         )
-
-        val buttonSize =
-            56.dp
 
         val buttonY =
             (
@@ -834,13 +635,7 @@ private fun BottomNavigationItems(
                     index ==
                             selectedIndex
 
-                val buttonX =
-                    itemWidth *
-                            index +
-                            (
-                                    itemWidth -
-                                            buttonSize
-                                    ) / 2
+                val buttonX = sideInset + itemSpacing * index
 
                 val iconScale by
                 animateFloatAsState(
@@ -898,7 +693,7 @@ private fun BottomNavigationItems(
                             iconColor,
                         modifier = Modifier
                             .size(
-                                24.dp
+                                24.dp * DOCK_SCALE
                             )
                             .graphicsLayer {
                                 scaleX =
@@ -928,7 +723,6 @@ private fun lerpDockDp(
 
 @Composable
 fun GlassNavigationSurface(
-    hazeState: HazeState,
     modifier: Modifier = Modifier,
     accented: Boolean = false,
     shape: Shape =
@@ -939,130 +733,17 @@ fun GlassNavigationSurface(
     @Composable
     BoxScope.() -> Unit
 ) {
-    val darkTheme =
-        isSystemInDarkTheme()
-
-    val surfaceColor =
-        MaterialTheme
-            .colorScheme
-            .surface
-
-    val hazeTint =
-        surfaceColor.copy(
-            alpha =
-                if (
-                    darkTheme
-                ) {
-                    0.74f
-                } else {
-                    0.58f
-                }
+    // Use a controlled satin surface in both themes. The live Haze
+    // backdrop could introduce a bright horizontal band when sampling the
+    // content/system-bar boundary on some Samsung devices.
+    Box(modifier = modifier) {
+        GlassActionSurface(
+            modifier = Modifier.matchParentSize(),
+            accented = accented,
+            shape = shape,
+            elevation = 6.dp,
+            dockBody = !accented
         )
-
-    val fallbackTint =
-        surfaceColor.copy(
-            alpha =
-                if (
-                    darkTheme
-                ) {
-                    0.42f
-                } else {
-                    0.25f
-                }
-        )
-
-    Box(
-        modifier = modifier
-            .shadow(
-                elevation =
-                    14.dp,
-                shape =
-                    shape,
-                clip =
-                    false,
-                ambientColor =
-                    Color.Black.copy(
-                        alpha =
-                            0.16f
-                    ),
-                spotColor =
-                    Color.Black.copy(
-                        alpha =
-                            0.20f
-                    )
-            )
-            .clip(
-                shape
-            )
-    ) {
-        /*
-         * Samsung's light navigation-bar boundary is still being sampled by
-         * Haze as a bright horizontal line. Dark mode does not show the issue.
-         *
-         * Dark theme keeps real backdrop blur. Light theme uses one uniform,
-         * translucent glass fill with no backdrop sampling, masks or gradient
-         * edges. This preserves the glass appearance while removing the
-         * device-specific white strip completely.
-         */
-        if (
-            darkTheme
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .hazeChild(
-                        state =
-                            hazeState,
-                        shape =
-                            shape,
-                        style =
-                            HazeStyle(
-                                tint =
-                                    hazeTint,
-                                blurRadius =
-                                    24.dp,
-                                noiseFactor =
-                                    0.035f
-                            )
-                    )
-                    .background(
-                        fallbackTint
-                    )
-                    .background(
-                        Color.White.copy(
-                            alpha =
-                                0.025f
-                        )
-                    )
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        MaterialTheme
-                            .colorScheme
-                            .surfaceVariant
-                            .copy(
-                                alpha =
-                                    0.94f
-                            )
-                    )
-            )
-        }
-
-        if (
-            accented
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        if (darkTheme) Brush.linearGradient(listOf(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.58f), MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.58f))) else Brush.linearGradient(listOf(Color(0xFF4675C3), Color(0xFF315DAB), Color(0xFF284E94)))
-                    )
-            )
-        }
-
         content()
     }
 }

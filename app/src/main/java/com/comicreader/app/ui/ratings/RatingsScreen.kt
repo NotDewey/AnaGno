@@ -29,6 +29,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,7 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.comicreader.app.domain.model.Comic
-import com.comicreader.app.ui.components.TopSearchBar
+import com.comicreader.app.ui.components.GlassSearchHeader
 import kotlin.math.roundToInt
 
 @Composable
@@ -49,6 +52,7 @@ fun RatingsScreen(
 ) {
     val state by
     viewModel.uiState.collectAsState()
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.onSearchQueryChanged("")
@@ -60,12 +64,14 @@ fun RatingsScreen(
                 .padding(padding)
                 .fillMaxSize()
         ) {
-            TopSearchBar(
+            GlassSearchHeader(
                 title = "Ratings",
                 query = state.searchQuery,
-                onQueryChange =
-                    viewModel::onSearchQueryChanged,
-                placeholder = "Search rated comics"
+                onQueryChange = viewModel::onSearchQueryChanged,
+                searchExpanded = searchExpanded,
+                onSearchExpandedChange = { searchExpanded = it },
+                placeholder = "Search rated comics",
+                searchDescription = "Search rated comics"
             )
 
             when {

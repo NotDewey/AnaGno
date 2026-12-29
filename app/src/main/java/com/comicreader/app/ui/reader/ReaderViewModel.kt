@@ -30,7 +30,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
@@ -41,9 +40,6 @@ enum class ReadingDirection { LEFT_TO_RIGHT, RIGHT_TO_LEFT }
 
 private const val BUBBLE_DIAGNOSTIC_TAG =
     BubbleDetectionContract.DIAGNOSTIC_TAG
-
-private const val PREVIEW_REQUEST_DEBOUNCE_MS =
-    50L
 
 data class PageNavigationRequest(
     val id: Long,
@@ -108,12 +104,8 @@ class ReaderViewModel @Inject constructor(
 
     private var completionMutationInFlight = false
 
-    /*
-     * Scrubber previews use a latest-request-wins pipeline. Rapid slider
-     * movement cancels only the pending debounce job; superseded page loads are
-     * cancelled without surfacing CancellationException as a page error.
-     */
-    private var previewRequestJob: Job? = null
+    // Only the active preview is requested by the rolling scrubber. Its UI
+    // coalesces intermediate thumb positions until this image is ready.
     private var latestPreviewTarget: Int? = null
 
     private val _uiState = MutableStateFlow(ReaderUiState())
@@ -204,84 +196,25 @@ class ReaderViewModel @Inject constructor(
     }
 
     /**
-     * Latest-page-wins scrubber loading.
-     *
-     * A short debounce prevents pages crossed during a fast drag from starting
-     * expensive extraction/decoding work. The currently displayed page and its
-     * immediate neighbors remain protected.
+     * Load the active scrubber sample immediately. The UI keeps this request
+     * stable until extraction and image decoding have finished, then chooses
+     * the latest thumb position. There is no trailing debounce to starve a drag.
      */
     fun requestPreviewPage(index: Int) {
-        val state =
-            _uiState.value
+        val state = _uiState.value
+        if (state.pages.isEmpty()) return
+        val target = index.coerceIn(state.pages.indices)
+        val current = state.currentPage
+        latestPreviewTarget = target
+        cancelPageLoadsExcept(setOf(current, current - 1, current + 1, target))
+        requestPage(target)
+    }
 
-        if (state.pages.isEmpty()) {
-            return
-        }
-
-        val target =
-            index.coerceIn(
-                0,
-                state.pages.lastIndex
-            )
-
-        if (
-            latestPreviewTarget ==
-            target &&
-            (
-                    state.pages[target]
-                        .localPath
-                        ?.let {
-                            File(it).isFile
-                        } ==
-                            true ||
-                            pageLoadJobs[target]
-                                ?.isActive ==
-                            true
-                    )
-        ) {
-            return
-        }
-
-        latestPreviewTarget =
-            target
-
-        previewRequestJob
-            ?.cancel()
-
-        previewRequestJob =
-            viewModelScope.launch {
-                /*
-                 * This is long enough to skip pages merely crossed by the
-                 * thumb, but short enough to feel immediate when it pauses.
-                 */
-                delay(
-                    PREVIEW_REQUEST_DEBOUNCE_MS
-                )
-
-                if (
-                    latestPreviewTarget !=
-                    target
-                ) {
-                    return@launch
-                }
-
-                val current =
-                    _uiState.value
-                        .currentPage
-
-                cancelPageLoadsExcept(
-                    setOf(
-                        current,
-                        current - 1,
-                        current + 1,
-                        target
-                    )
-                )
-
-                requestPage(
-                    target
-                )
-            }
+    fun stopPreviewRequests() {
+        if (latestPreviewTarget == null) return
+        clearPreviewRequest()
+        val current = _uiState.value.currentPage
+        cancelPageLoadsExcept(setOf(current, current - 1, current + 1))
     }
 
     fun onPageChangedFromReader(page: Int, session: Long) {
@@ -290,6 +223,9 @@ class ReaderViewModel @Inject constructor(
             Log.d("AnaGnoReaderHandoff", "ignored stale page=$page session=$session active=${state.readerEngineSession}")
             return
         }
+        // The live engine remains mounted behind Workspace. Its duplicate
+        // notification of the already selected page must not cancel a scrub.
+        if (latestPreviewTarget != null && page == state.currentPage) return
         onPageChanged(page)
     }
 
@@ -880,29 +816,8 @@ class ReaderViewModel @Inject constructor(
         val updatedPage =
             pages[index]
 
-        if (
-            index ==
-            latestPreviewTarget &&
-            updatedPage.errorMessage ==
-            null &&
-            updatedPage.localPath
-                ?.let {
-                    File(it).isFile
-                } ==
-            true
-        ) {
-            /*
-             * The requested preview has priority. Only after it is available do
-             * we warm the adjacent workspace cards.
-             */
-            requestPage(
-                index - 1
-            )
-            requestPage(
-                index + 1
-            )
-        }
-
+        // Warm adjacent pages on committed navigation, not on every
+        // intermediate scrubber sample. That keeps extraction focused.
         if (index == _uiState.value.currentPage && _uiState.value.bubbleZoomEnabled) {
             if (updatedPage.errorMessage == null &&
                 updatedPage.localPath?.let { File(it).isFile } == true
@@ -1173,12 +1088,7 @@ class ReaderViewModel @Inject constructor(
     }
 
     private fun clearPreviewRequest() {
-        previewRequestJob
-            ?.cancel()
-        previewRequestJob =
-            null
-        latestPreviewTarget =
-            null
+        latestPreviewTarget = null
     }
 
     private fun cancelPageLoadsExcept(indices: Set<Int>) {

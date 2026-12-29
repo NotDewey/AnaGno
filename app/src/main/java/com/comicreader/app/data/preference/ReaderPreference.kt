@@ -25,10 +25,18 @@ enum class ReaderExperience { STANDARD, PAGE_TURN_3D, BUBBLE_ZOOM }
 /** Global reader preferences. One selected option per category. */
 data class GlobalReaderSettings(
     val pageNavigation: PageNavigation = PageNavigation.SWIPE,
-    val zoomGesture: ZoomGesture = ZoomGesture.PINCH,
+    val zoomGesture: ZoomGesture = ZoomGesture.DOUBLE_TAP,
     val readingDirection: ReadingDirection = ReadingDirection.LEFT_TO_RIGHT,
     val experience: ReaderExperience = ReaderExperience.PAGE_TURN_3D
 )
+
+/** 3D Page Turn never accepts pinch; normalize old settings and new edits. */
+internal fun GlobalReaderSettings.withCompatibleZoom(): GlobalReaderSettings =
+    if (experience == ReaderExperience.PAGE_TURN_3D && zoomGesture != ZoomGesture.DOUBLE_TAP) {
+        copy(zoomGesture = ZoomGesture.DOUBLE_TAP)
+    } else {
+        this
+    }
 
 private val globalPageNavigationKey = stringPreferencesKey("global_page_navigation")
 private val globalZoomGestureKey = stringPreferencesKey("global_zoom_gesture")
@@ -45,7 +53,7 @@ private fun Preferences.toGlobalReaderSettings() = GlobalReaderSettings(
     zoomGesture = enumValue(globalZoomGestureKey, ZoomGesture.PINCH),
     readingDirection = enumValue(globalDirectionKey, ReadingDirection.LEFT_TO_RIGHT),
     experience = enumValue(globalExperienceKey, ReaderExperience.PAGE_TURN_3D)
-)
+).withCompatibleZoom()
 
 @Singleton
 class ReaderPreferences @Inject constructor(
@@ -57,12 +65,14 @@ class ReaderPreferences @Inject constructor(
             .distinctUntilChanged()
 
     suspend fun saveGlobalSettings(settings: GlobalReaderSettings) {
-        // One atomic transaction; retain all legacy per-comic layout keys.
+        // Mode and its required zoom gesture are committed together.
+        // Retain all legacy per-comic layout keys.
+        val compatible = settings.withCompatibleZoom()
         context.readerPreferencesDataStore.edit { preferences ->
-            preferences[globalPageNavigationKey] = settings.pageNavigation.name
-            preferences[globalZoomGestureKey] = settings.zoomGesture.name
-            preferences[globalDirectionKey] = settings.readingDirection.name
-            preferences[globalExperienceKey] = settings.experience.name
+            preferences[globalPageNavigationKey] = compatible.pageNavigation.name
+            preferences[globalZoomGestureKey] = compatible.zoomGesture.name
+            preferences[globalDirectionKey] = compatible.readingDirection.name
+            preferences[globalExperienceKey] = compatible.experience.name
         }
     }
 

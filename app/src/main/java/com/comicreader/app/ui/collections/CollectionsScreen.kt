@@ -41,16 +41,11 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CardDefaults
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
@@ -107,7 +102,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -163,6 +157,9 @@ import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.ComicCollection
 import com.comicreader.app.domain.model.CollectionLayoutStyle
 import com.comicreader.app.ui.components.ContextualDockAction
+import com.comicreader.app.ui.components.GlassActionIconButton
+import com.comicreader.app.ui.components.GlassMenuPopup
+import com.comicreader.app.ui.components.GlassSearchHeader
 import com.comicreader.app.ui.components.SearchPill
 import com.comicreader.app.ui.components.TopSearchBar
 import com.comicreader.app.ui.library.ComicDetailsSheet
@@ -189,7 +186,6 @@ fun CollectionsScreen(
 
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
-    val searchFocus = remember { FocusRequester() }
     var isEditing by rememberSaveable { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var managementTarget by remember { mutableStateOf<ComicCollection?>(null) }
@@ -542,49 +538,51 @@ fun CollectionsScreen(
                 .fillMaxSize()
         ) {
             if (!isEditing) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Collections", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp),
-                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    FilledTonalIconButton(modifier = Modifier.liquidAction(depth = false), colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB),
-                        contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White
-                    ), onClick = {
-                        searchExpanded = !searchExpanded
-                        if (!searchExpanded) viewModel.onSearchQueryChanged("")
-                    }) {
-                        Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
-                            contentDescription = if (searchExpanded) "Close search" else "Search collections")
-                    }
-                    Box {
-                        IconButton(onClick = { menuExpanded = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Collection options")
+                GlassSearchHeader(
+                    title = "Collections",
+                    query = state.searchQuery,
+                    onQueryChange = viewModel::onSearchQueryChanged,
+                    searchExpanded = searchExpanded,
+                    onSearchExpandedChange = { searchExpanded = it },
+                    placeholder = "Search collections",
+                    searchDescription = "Search collections",
+                    trailing = {
+                        Box {
+                            GlassActionIconButton(
+                                onClick = { menuExpanded = true },
+                                overlayColor = if (menuExpanded) {
+                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.055f)
+                                } else Color.Transparent
+                            ) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "Collection options")
+                            }
+                            GlassMenuPopup(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Create collection", style = MaterialTheme.typography.bodyLarge) },
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    onClick = {
+                                        menuExpanded = false
+                                        viewModel.startCreation()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Manage collections", style = MaterialTheme.typography.bodyLarge) },
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)),
+                                    enabled = state.totalCollectionCount > 0,
+                                    onClick = {
+                                        menuExpanded = false
+                                        searchExpanded = false
+                                        viewModel.onSearchQueryChanged("")
+                                        isEditing = true
+                                    }
+                                )
+                            }
                         }
-                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                            DropdownMenuItem(text = { Text("Create collection") }, onClick = {
-                                menuExpanded = false
-                                viewModel.startCreation()
-                            })
-                            DropdownMenuItem(text = { Text("Manage collections") },
-                                enabled = state.totalCollectionCount > 0, onClick = {
-                                    menuExpanded = false
-                                    searchExpanded = false
-                                    viewModel.onSearchQueryChanged("")
-                                    isEditing = true
-                                })
-                        }
                     }
-                }
-                if (searchExpanded) {
-                    SearchPill(query = state.searchQuery, onQueryChange = viewModel::onSearchQueryChanged,
-                        placeholder = "Search collections",
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                            .focusRequester(searchFocus))
-                    LaunchedEffect(Unit) { searchFocus.requestFocus() }
-                }
+                )
             }
 
             when {
@@ -1297,7 +1295,7 @@ private fun CollectionBrowsingSheet(
                     onRead = { detailId = null; onComicClick(comic) },
                     onFavorite = { libraryViewModel.toggleFavorite(comic) },
                     onRename = { requestAction("Rename comic") },
-                    onFinish = { requestAction("Mark as finished") },
+                    onToggleFinished = { requestAction(if (comic.isFinished) "Mark as unfinished" else "Mark as finished") },
                     onRemoveFromContinue = { requestAction("Remove from Continue Reading") },
                     onDelete = { requestAction("Remove from library") }
                 )
@@ -1313,6 +1311,7 @@ private fun CollectionBrowsingSheet(
                             Text(when (action) {
                                 "Remove from library" -> "Remove ${comic.title} from your library and all collections?"
                                 "Mark as finished" -> "Mark ${comic.title} as finished?"
+                                "Mark as unfinished" -> "Mark ${comic.title} as unfinished? Your saved reading progress and rating will be kept."
                                 else -> "Remove ${comic.title} from Continue Reading?"
                             })
                         }
@@ -1322,6 +1321,7 @@ private fun CollectionBrowsingSheet(
                             when (action) {
                                 "Rename comic" -> libraryViewModel.renameComic(comic, comicRename.trim())
                                 "Mark as finished" -> libraryViewModel.markFinished(listOf(comic))
+                                "Mark as unfinished" -> libraryViewModel.markUnfinished(listOf(comic))
                                 "Remove from Continue Reading" -> libraryViewModel.removeFromContinueReading(listOf(comic))
                                 "Remove from library" -> libraryViewModel.deleteComics(listOf(comic))
                             }

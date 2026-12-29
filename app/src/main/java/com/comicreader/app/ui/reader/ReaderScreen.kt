@@ -85,6 +85,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -148,6 +149,10 @@ fun ReaderScreen(
     var retainedScrubberPreviewPage by rememberSaveable {
         mutableStateOf<Int?>(null)
     }
+    // Separate the thumb's latest target from the one image being prepared.
+    // Finishing one sample prevents a fast drag from cancelling every decode.
+    var latestScrubberTargetPage by remember { mutableStateOf<Int?>(null) }
+    var failedScrubberPreviewPage by remember { mutableStateOf<Int?>(null) }
 
     /*
      * A slider release is an external workspace navigation transaction:
@@ -160,6 +165,41 @@ fun ReaderScreen(
     var pendingScrubberCommitPage by
     rememberSaveable {
         mutableStateOf<Int?>(null)
+    }
+
+    fun startScrubberPreview(page: Int) {
+        failedScrubberPreviewPage = null
+        scrubberPreviewPage = page
+        viewModel.requestPreviewPage(page)
+    }
+
+    fun clearScrubberPreview() {
+        latestScrubberTargetPage = null
+        failedScrubberPreviewPage = null
+        scrubberPreviewPage = null
+        retainedScrubberPreviewPage = null
+        pendingScrubberCommitPage = null
+        viewModel.stopPreviewRequests()
+    }
+
+    val activeScrubberError = scrubberPreviewPage?.let { state.pages.getOrNull(it)?.errorMessage }
+    LaunchedEffect(
+        controlsVisible, scrubberPreviewPage, retainedScrubberPreviewPage,
+        failedScrubberPreviewPage, activeScrubberError, pendingScrubberCommitPage
+    ) {
+        val active = scrubberPreviewPage ?: return@LaunchedEffect
+        if (!controlsVisible || pendingScrubberCommitPage != null) return@LaunchedEffect
+        val finished = retainedScrubberPreviewPage == active ||
+            failedScrubberPreviewPage == active || activeScrubberError != null
+        if (!finished) return@LaunchedEffect
+
+        // Present the newly decoded sample before promoting the newest thumb
+        // position. The thumb itself is intentionally not an effect key: a
+        // stream of touch events must not cancel this handoff.
+        withFrameNanos { }
+        if (controlsVisible && pendingScrubberCommitPage == null && scrubberPreviewPage == active) {
+            latestScrubberTargetPage?.takeIf { it != active }?.let(::startScrubberPreview)
+        }
     }
 
     val relinkLauncher = rememberLauncherForActivityResult(
@@ -186,13 +226,14 @@ fun ReaderScreen(
     }
 
     LaunchedEffect(controlsVisible) {
-        if (!controlsVisible) {
-            scrubberPreviewPage =
-                null
-            retainedScrubberPreviewPage =
-                null
-            pendingScrubberCommitPage =
-                null
+        if (!controlsVisible) clearScrubberPreview()
+    }
+    // A restored activity has no live finger gesture. A committed handoff can
+    // still resume, but an abandoned drag must not leave a preview over it.
+    LaunchedEffect(Unit) {
+        if (pendingScrubberCommitPage == null && scrubberPreviewPage != null &&
+            latestScrubberTargetPage == null) {
+            clearScrubberPreview()
         }
     }
 
@@ -408,33 +449,29 @@ fun ReaderScreen(
             showReaderSettings = true
         },
         onPreviewPageNeeded = { page ->
-            /*
-             * A new drag supersedes any older slider handoff.
-             */
-            pendingScrubberCommitPage =
-                null
-            if (
-                retainedScrubberPreviewPage ==
-                null
-            ) {
-                /*
-                 * Keep the already-presented reader page visible until the
-                 * first scrubber target has actually decoded.
-                 */
-                retainedScrubberPreviewPage =
-                    state.currentPage
+            // New thumb positions replace only the pending target, not an
+            // image already being extracted/decoded.
+            val wasCommitting = pendingScrubberCommitPage != null
+            pendingScrubberCommitPage = null
+            latestScrubberTargetPage = page
+            if (retainedScrubberPreviewPage == null) {
+                retainedScrubberPreviewPage = state.currentPage
             }
-            scrubberPreviewPage =
-                page
-            viewModel.requestPreviewPage(
-                page
-            )
+            val active = scrubberPreviewPage
+            val activeFinished = active == null || active == retainedScrubberPreviewPage ||
+                active == failedScrubberPreviewPage ||
+                state.pages.getOrNull(active ?: -1)?.errorMessage != null
+            if (wasCommitting || (activeFinished && active != page)) {
+                startScrubberPreview(page)
+            }
         },
         onScrubberCommit = { page ->
             /*
              * Do not clear the preview here. It hides the carousel's instant
              * repositioning and disappears only after workspace confirmation.
              */
+            latestScrubberTargetPage = null
+            failedScrubberPreviewPage = null
             pendingScrubberCommitPage =
                 page
             if (
@@ -454,16 +491,10 @@ fun ReaderScreen(
             /*
              * Normal carousel/tap navigation remains immediate.
              */
-            pendingScrubberCommitPage =
-                null
-            viewModel.jumpToPage(
-                page
-            )
-            scrubberPreviewPage =
-                null
-            retainedScrubberPreviewPage =
-                null
+            viewModel.jumpToPage(page)
+            clearScrubberPreview()
         },
+        scrubberActive = scrubberPreviewPage != null,
         externalTargetPage =
             pendingScrubberCommitPage,
         onExternalTargetReady = { page ->
@@ -471,12 +502,7 @@ fun ReaderScreen(
                 pendingScrubberCommitPage ==
                 page
             ) {
-                pendingScrubberCommitPage =
-                    null
-                scrubberPreviewPage =
-                    null
-                retainedScrubberPreviewPage =
-                    null
+                clearScrubberPreview()
             }
         },
         onCurrentPageTap = {
@@ -623,10 +649,14 @@ fun ReaderScreen(
                                 previewIndex
                         }
                     },
+                    onRequestedImageFailed = {
+                        if (scrubberPreviewPage == previewIndex) {
+                            failedScrubberPreviewPage = previewIndex
+                        }
+                    },
                     onRetry = {
-                        viewModel.requestPreviewPage(
-                            previewIndex
-                        )
+                        failedScrubberPreviewPage = null
+                        viewModel.requestPreviewPage(previewIndex)
                     },
                     modifier = Modifier
                         .matchParentSize()
@@ -1756,21 +1786,6 @@ internal fun ReaderBottomControls(
         }
     }
 
-    /*
-     * Runs only when the rounded page number changes. Tiny movements inside
-     * the same page do not start duplicate page loads.
-     */
-    LaunchedEffect(
-        sliderIsBeingDragged,
-        previewPageIndex
-    ) {
-        if (sliderIsBeingDragged) {
-            onPreviewPageNeeded(
-                previewPageIndex
-            )
-        }
-    }
-
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1872,10 +1887,15 @@ internal fun ReaderBottomControls(
                                 0f,
                                 sliderMax
                             ),
-                        onValueChange = {
-                            sliderIsBeingDragged =
-                                true
-                            sliderPage = it
+                        onValueChange = { value ->
+                            val nextPage = value.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                            val previousPage = sliderPage.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                            val firstMovement = !sliderIsBeingDragged
+                            sliderIsBeingDragged = true
+                            sliderPage = value
+                            if (firstMovement || nextPage != previousPage) {
+                                onPreviewPageNeeded(nextPage)
+                            }
                         },
                         onValueChangeFinished = {
                             val selectedPage =
@@ -1930,16 +1950,25 @@ internal fun ReaderBottomControls(
                     Modifier.width(12.dp)
                 )
 
-                Text(
-                    text =
-                        "${sliderPage.roundToInt() + 1} / $pageCount",
-                    color = Color(0xFF30343B),
-                    style =
-                        MaterialTheme.typography
-                            .bodySmall,
-                    modifier = Modifier
-                        .padding(bottom = 5.dp)
-                )
+                // Reserve the largest counter width even at single-digit
+                // pages so the thumb track never changes length mid-drag.
+                val counterStyle = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
+                Box(
+                    modifier = Modifier.padding(bottom = 5.dp),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Text(
+                        text = "$pageCount / $pageCount",
+                        color = Color.Transparent,
+                        style = counterStyle,
+                        modifier = Modifier.clearAndSetSemantics { }
+                    )
+                    Text(
+                        text = "${previewPageIndex + 1} / $pageCount",
+                        color = Color(0xFF30343B),
+                        style = counterStyle
+                    )
+                }
             }
         }
     }
@@ -1993,6 +2022,7 @@ private fun ScrubberLivePagePreview(
     retainedPage: ReaderPage?,
     retainedPageNumber: Int?,
     onRequestedImageReady: () -> Unit,
+    onRequestedImageFailed: () -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2020,45 +2050,57 @@ private fun ScrubberLivePagePreview(
         )
     }
 
-    val hasRetainedImage =
-        retainedPath !=
-                null
+    val hasRetainedImage = retainedPath != null
+    var requestedImageFailed by remember(page?.ref?.index, requestedPath) {
+        mutableStateOf(false)
+    }
 
     Box(
-        modifier = modifier
-            .background(Color.White),
-        contentAlignment =
-            Alignment.Center
+        modifier = modifier.background(Color.White),
+        contentAlignment = Alignment.Center
     ) {
-        /*
-         * Sticky preview layer: never discard the last decoded page merely
-         * because a distant scrubber target is still being extracted or
-         * decoded. The new target is prepared above this layer and becomes
-         * visible only after ReliableLocalPageImage reports success.
-         */
-        if (
-            hasRetainedImage &&
-            !retainedIsRequested
-        ) {
-            ReliableLocalPageImage(
-                pageIndex =
-                    requireNotNull(
-                        retainedPage
-                    ).ref.index,
-                loadedPath =
-                    requireNotNull(
-                        retainedPath
-                    ),
-                contentDescription =
-                    "Retained preview page ${retainedPageNumber ?: retainedPage.ref.index + 1}",
-                contentScale =
-                    ContentScale.Fit,
-                onPageNeeded = {},
-                errorTextColor =
-                    Color(0xFF30343B),
-                modifier = Modifier
-                    .fillMaxSize()
-            )
+        // Keep both layers at one keyed composition site. When a decoded
+        // target is promoted to retained, its Coil painter stays mounted
+        // instead of being recreated and potentially flashing a loading frame.
+        val layers = buildList {
+            if (retainedPage != null && retainedPath != null && !retainedIsRequested) {
+                add(retainedPage)
+            }
+            if (page != null && requestedPath != null) add(page)
+        }
+        layers.forEach { layer ->
+            val path = requireNotNull(layer.localPath)
+            val isRequested = layer.ref.index == page?.ref?.index && path == requestedPath
+            key(layer.ref.index, path) {
+                ReliableLocalPageImage(
+                    pageIndex = layer.ref.index,
+                    loadedPath = path,
+                    contentDescription = if (isRequested) "Preview page $pageNumber"
+                        else "Retained preview page ${retainedPageNumber ?: layer.ref.index + 1}",
+                    contentScale = ContentScale.Fit,
+                    onPageNeeded = { if (isRequested) onRetry() },
+                    onImageReadyChanged = { ready ->
+                        if (isRequested) {
+                            requestedImageReady = ready
+                            if (ready) {
+                                requestedImageFailed = false
+                                onRequestedImageReady()
+                            }
+                        }
+                    },
+                    onImageFailed = {
+                        if (isRequested) {
+                            requestedImageFailed = true
+                            onRequestedImageFailed()
+                        }
+                    },
+                    errorTextColor = Color(0xFF30343B),
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        alpha = if (!isRequested || requestedImageReady || requestedImageFailed ||
+                            !hasRetainedImage || retainedIsRequested) 1f else 0f
+                    }
+                )
+            }
         }
 
         when {
@@ -2125,49 +2167,7 @@ private fun ScrubberLivePagePreview(
                 }
             }
 
-            else -> {
-                val loadedPath =
-                    requireNotNull(
-                        page.localPath
-                    )
-
-                ReliableLocalPageImage(
-                    pageIndex =
-                        page.ref.index,
-                    loadedPath =
-                        loadedPath,
-                    contentDescription =
-                        "Preview page $pageNumber",
-                    contentScale =
-                        ContentScale.Fit,
-                    onPageNeeded =
-                        onRetry,
-                    onImageReadyChanged = { ready ->
-                        requestedImageReady =
-                            ready
-
-                        if (ready) {
-                            onRequestedImageReady()
-                        }
-                    },
-                    errorTextColor =
-                        Color(0xFF30343B),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            alpha =
-                                if (
-                                    requestedImageReady ||
-                                    !hasRetainedImage ||
-                                    retainedIsRequested
-                                ) {
-                                    1f
-                                } else {
-                                    0f
-                                }
-                        }
-                )
-            }
+            else -> Unit // The keyed image layers above handle decoding.
         }
     }
 }
@@ -3507,7 +3507,8 @@ internal fun ReliableLocalPageImage(
     modifier: Modifier = Modifier,
     errorTextColor: Color = Color.White,
     onImageReadyChanged: (Boolean) -> Unit = {},
-    onImageDrawn: (() -> Unit)? = null
+    onImageDrawn: (() -> Unit)? = null,
+    onImageFailed: (() -> Unit)? = null
 ) {
     val context =
         LocalContext.current
@@ -3517,6 +3518,7 @@ internal fun ReliableLocalPageImage(
 
     val currentOnImageReadyChanged by
     rememberUpdatedState(onImageReadyChanged)
+    val currentOnImageFailed by rememberUpdatedState(onImageFailed)
 
     var retryGeneration by
     remember(
@@ -3718,6 +3720,7 @@ internal fun ReliableLocalPageImage(
                     }
 
                     else -> {
+                        SideEffect { currentOnImageFailed?.invoke() }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()

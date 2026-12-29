@@ -8,11 +8,13 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.comicreader.app.data.comic.DuplicateComicImport
 import com.comicreader.app.data.repository.ComicRepository
 import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.PanelAnalysisProgress
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +105,9 @@ class LibraryViewModel @Inject constructor(
     private val isImporting = MutableStateFlow(false)
     private val importProgress = MutableStateFlow<Float?>(null)
     private val errorMessage = MutableStateFlow<String?>(null)
+    private val _pendingDuplicateImport = MutableStateFlow<DuplicateComicImport?>(null)
+    val pendingDuplicateImport = _pendingDuplicateImport.asStateFlow()
+    private var duplicateDecision: CompletableDeferred<Boolean>? = null
 
     private val _sortOption = MutableStateFlow(LibrarySortOption.DATE_ADDED)
     val sortOption = _sortOption.asStateFlow()
@@ -251,16 +256,19 @@ class LibraryViewModel @Inject constructor(
 
     /** Called with URIs returned from the SAF "open document(s)" picker. */
     fun importComicFiles(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+        if (uris.isEmpty() || isImporting.value) return
+        isImporting.value = true
+        importProgress.value = 0f
 
         viewModelScope.launch {
-            isImporting.value = true
-            importProgress.value = 0f
-
             try {
-                repository.importMultiple(uris) { progress ->
-                    importProgress.value = progress
-                }
+                repository.importMultiple(
+                    uris = uris,
+                    onDuplicate = ::awaitDuplicateDecision,
+                    onProgress = { progress -> importProgress.value = progress }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 errorMessage.value = "Couldn't import: ${e.message ?: e::class.simpleName}"
             } finally {
@@ -268,6 +276,26 @@ class LibraryViewModel @Inject constructor(
                 importProgress.value = null
             }
         }
+    }
+
+    private suspend fun awaitDuplicateDecision(duplicate: DuplicateComicImport): Boolean {
+        // The import coroutine and dialog callbacks run on the ViewModel's Main
+        // dispatcher. Awaiting this decision does not block the UI thread.
+        val decision = CompletableDeferred<Boolean>()
+        duplicateDecision = decision
+        _pendingDuplicateImport.value = duplicate
+        return try {
+            decision.await()
+        } finally {
+            _pendingDuplicateImport.value = null
+            duplicateDecision = null
+        }
+    }
+
+    fun resolveDuplicateImport(duplicate: DuplicateComicImport, importAgain: Boolean) {
+        // Ignore callbacks from an already-dismissed dialog during a batch.
+        if (_pendingDuplicateImport.value !== duplicate) return
+        duplicateDecision?.complete(importAgain)
     }
 
     fun dismissError() {
@@ -310,6 +338,22 @@ class LibraryViewModel @Inject constructor(
         viewModelScope.launch {
             comics.forEach { comic ->
                 repository.markFinished(comic.id)
+            }
+        }
+    }
+
+    fun markUnfinished(comics: List<Comic>) {
+        if (comics.isEmpty()) return
+
+        viewModelScope.launch {
+            try {
+                comics.forEach { comic ->
+                    repository.markUnfinished(comic.id)
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                errorMessage.value = "Couldn't mark unfinished: ${error.message ?: error::class.simpleName}"
             }
         }
     }

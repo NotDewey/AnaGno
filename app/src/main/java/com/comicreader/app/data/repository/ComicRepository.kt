@@ -13,6 +13,8 @@ import com.comicreader.app.data.bubble.BubbleDetector
 import com.comicreader.app.data.bubble.BubblePageStatus
 import com.comicreader.app.data.cbz.CbzExtractor
 import com.comicreader.app.data.comic.ComicContentManager
+import com.comicreader.app.data.comic.ComicDuplicateDetector
+import com.comicreader.app.data.comic.DuplicateComicImport
 import com.comicreader.app.data.comic.ComicPageRef
 import com.comicreader.app.data.inference.IdleModelResource
 import com.comicreader.app.data.local.dao.BookmarkDao
@@ -66,6 +68,9 @@ class ComicRepository @Inject constructor(
 ) {
 
     private val content = ComicContentManager(context, extractor)
+    // Multiple library entries may refer to one source/cache. Serialize
+    // mutations of those references so cleanup never races an import/relink.
+    private val sourceMutationMutex = Mutex()
     private val bubbleDetectionLocks = ConcurrentHashMap<String, Mutex>()
     // Startup maintenance belongs to this singleton, not a library tab.
     // It must survive navigation, and run at most once in the app process.
@@ -186,21 +191,33 @@ class ComicRepository @Inject constructor(
 
     suspend fun getComic(id: Long): Comic? = comicDao.getById(id)?.toDomain()
 
-    /**
-     * Imports a CBZ, CBR, or PDF without copying the source document.
-     * Reimporting the same URI repairs an older library entry.
-     */
+    private suspend fun <T> withSourceMutation(block: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            sourceMutationMutex.withLock { block() }
+        }
+
+    /** Single-source repair API retained for existing maintenance callers. */
     suspend fun importComic(
         uri: Uri,
         onProgress: (Float) -> Unit = {}
-    ): Comic = withContext(Dispatchers.IO) {
+    ): Comic = importComicInternal(uri, createSeparateEntry = false, onProgress = onProgress)
+
+    /**
+     * Imports without copying the source document. Library batch imports
+     * create a separate entry after the user has approved any duplicate.
+     */
+    private suspend fun importComicInternal(
+        uri: Uri,
+        createSeparateEntry: Boolean,
+        onProgress: (Float) -> Unit
+    ): Comic = withSourceMutation {
         context.contentResolver.takePersistableUriPermission(
             uri,
             Intent.FLAG_GRANT_READ_URI_PERMISSION
         )
 
         val uriString = uri.toString()
-        val existing = comicDao.getByUri(uriString)
+        val existing = if (createSeparateEntry) null else comicDao.getByUri(uriString)
         val cacheKey = sha1(uriString)
         onProgress(0.1f)
         val prepared = content.prepareComic(
@@ -215,13 +232,9 @@ class ComicRepository @Inject constructor(
             .ifBlank { "Untitled" }
 
         if (existing != null) {
-            val repaired = existing.copy(
-                title = title,
-                coverPagePath = prepared.coverPath,
-                pageCount = prepared.pageCount
-            )
-            comicDao.update(repaired)
-            return@withContext repaired.toDomain()
+            comicDao.refreshImportMetadata(existing.id, prepared.coverPath, prepared.pageCount)
+            return@withSourceMutation comicDao.getById(existing.id)?.toDomain()
+                ?: error("Comic was removed during re-import")
         }
 
         val comic = Comic(
@@ -236,14 +249,38 @@ class ComicRepository @Inject constructor(
 
     suspend fun importMultiple(
         uris: List<Uri>,
+        onDuplicate: suspend (DuplicateComicImport) -> Boolean,
         onProgress: (Float) -> Unit = {}
     ): List<Comic> {
         if (uris.isEmpty()) return emptyList()
-        return uris.mapIndexed { index, uri ->
-            importComic(uri) { fileProgress ->
-                onProgress((index + fileProgress) / uris.size.toFloat())
-            }
+        val detector = ComicDuplicateDetector(context.contentResolver)
+        // Include the entire library, independent of search/filter state.
+        val library = withContext(Dispatchers.IO) {
+            comicDao.getAll().map { it.toDomain() }.toMutableList()
         }
+        val imported = mutableListOf<Comic>()
+
+        uris.forEachIndexed { index, uri ->
+            val duplicate = withContext(Dispatchers.IO) {
+                detector.findMatch(uri, library)?.let { existing ->
+                    val fileName = runCatching { content.displayName(uri) }.getOrNull()
+                        ?.takeIf { it.isNotBlank() } ?: "Selected comic"
+                    DuplicateComicImport(fileName, existing, existing.uri == uri.toString())
+                }
+            }
+            // No file preparation or DB update until the user explicitly agrees.
+            if (duplicate == null || onDuplicate(duplicate)) {
+                val comic = importComicInternal(uri, createSeparateEntry = true) { fileProgress ->
+                    onProgress((index + fileProgress) / uris.size.toFloat())
+                }
+                imported += comic
+                // This also catches duplicates among the current selection.
+                library += comic
+            }
+            // Skipping one file does not cancel the rest of the batch.
+            onProgress((index + 1) / uris.size.toFloat())
+        }
+        return imported
     }
 
     suspend fun getPageRefs(comic: Comic): List<ComicPageRef> =
@@ -260,7 +297,7 @@ class ComicRepository @Inject constructor(
         )
 
     /** Reconnects an existing library entry to a moved/reselected source file. */
-    suspend fun relinkComic(comicId: Long, newUri: Uri): Comic = withContext(Dispatchers.IO) {
+    suspend fun relinkComic(comicId: Long, newUri: Uri): Comic = withSourceMutation {
         context.contentResolver.takePersistableUriPermission(
             newUri,
             Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -287,7 +324,8 @@ class ComicRepository @Inject constructor(
         )
         comicDao.update(updated)
 
-        if (oldCacheKey != newCacheKey) {
+        if (oldCacheKey != newCacheKey && comicDao.getByUri(existing.uri) == null) {
+            // Other entries may still read this source and its shared cache.
             content.clearComic(oldCacheKey)
         }
         updated.toDomain()
@@ -353,11 +391,18 @@ class ComicRepository @Inject constructor(
     }
 
     suspend fun deleteComic(comic: Comic) {
-        PanelDetectionScheduler.cancel(context, comic.id)
-        BubbleDetectionScheduler.cancel(context, comic.id)
-        comicDao.delete(comic.toEntity())
-        content.clearComic(sha1(comic.uri))
-        File(context.filesDir, "bubble_masks/${comic.id}").deleteRecursively()
+        withSourceMutation<Unit> {
+            val existing = comicDao.getById(comic.id) ?: return@withSourceMutation
+            PanelDetectionScheduler.cancel(context, comic.id)
+            BubbleDetectionScheduler.cancel(context, comic.id)
+            comicDao.delete(existing)
+            // Covers and page caches are keyed by the original URI. Retain
+            // them until the last library entry using that source is removed.
+            if (comicDao.getByUri(existing.uri) == null) {
+                content.clearComic(sha1(existing.uri))
+            }
+            File(context.filesDir, "bubble_masks/${comic.id}").deleteRecursively()
+        }
     }
 
     fun observeBookmarks(comicId: Long): Flow<List<Bookmark>> =

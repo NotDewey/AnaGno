@@ -2,7 +2,10 @@ package com.comicreader.app.ui.settings
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -21,15 +24,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.comicreader.app.data.preferences.PageNavigation
 import com.comicreader.app.data.preferences.ReaderExperience
 import com.comicreader.app.data.preferences.ZoomGesture
 import com.comicreader.app.ui.reader.ReadingDirection
+import com.comicreader.app.ui.components.GlassActionIconButton
+import com.comicreader.app.ui.components.GlassActionSurface
+import com.comicreader.app.ui.components.glassSelectionBrush
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,10 +70,26 @@ fun SettingsScreen(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Settings", fontWeight = FontWeight.Bold) },
+                title = {
+                    Text(
+                        "Settings",
+                        style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack, enabled = !state.isSaving) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                    GlassActionIconButton(
+                        modifier = Modifier.padding(start = 8.dp, end = 4.dp),
+                        onClick = onBack,
+                        enabled = !state.isSaving
+                    ) {
+                        // A brief write lock must not flash the toolbar icon.
+                        Icon(
+                            Icons.Default.ArrowBack,
+                            contentDescription = "Back",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -99,9 +124,8 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (state.isSaving) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
+                // Settings are saved immediately in the background. Do not
+                // insert a transient progress row that moves the entire column.
                 state.error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
@@ -134,10 +158,10 @@ fun SettingsScreen(
                         ZoomGesture.DOUBLE_TAP to "Double tap to zoom"
                     ),
                     enabled = !state.isSaving,
-                    note = if (settings.zoomGesture == ZoomGesture.DOUBLE_TAP) {
-                        "Standard reader only. Double tap again to zoom out."
-                    } else {
-                        "Manual zoom is available in the standard reader."
+                    note = "3D Page Turn requires double tap to zoom.",
+                    optionEnabled = { gesture ->
+                        settings.experience != ReaderExperience.PAGE_TURN_3D ||
+                            gesture == ZoomGesture.DOUBLE_TAP
                     },
                     onSelect = { viewModel.update(settings.copy(zoomGesture = it)) }
                 )
@@ -182,27 +206,23 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                    ) {
-                        Column {
-                            SettingsActionRow(
-                                label = "Manage library",
-                                enabled = canManageLibrary && !state.isSaving,
-                                onClick = onManageLibrary
-                            )
-                            HorizontalDivider(
-                                Modifier.padding(horizontal = 16.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                            )
-                            SettingsActionRow(
-                                label = "Manage Continue Reading",
-                                enabled = canManageContinueReading && !state.isSaving,
-                                onClick = onManageContinueReading
-                            )
-                        }
+                    SettingsGlassGroup {
+                        SettingsActionRow(
+                            label = "Manage library",
+                            enabled = canManageLibrary,
+                            isSaving = state.isSaving,
+                            onClick = onManageLibrary
+                        )
+                        HorizontalDivider(
+                            Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        SettingsActionRow(
+                            label = "Manage Continue Reading",
+                            enabled = canManageContinueReading,
+                            isSaving = state.isSaving,
+                            onClick = onManageContinueReading
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -211,12 +231,43 @@ fun SettingsScreen(
     }
 }
 
+// Concentric corners: the outer radius is exactly the inner radius
+// plus the uniform clearance, including when the first or last row is selected.
+private val SETTINGS_SELECTION_RADIUS = 15.dp
+private val SETTINGS_SELECTION_INSET = 5.dp
+
+/** A decorative satin panel behind the original interactive settings rows. */
 @Composable
-private fun SettingsActionRow(label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun SettingsGlassGroup(
+    contentModifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val shape = RoundedCornerShape(SETTINGS_SELECTION_RADIUS + SETTINGS_SELECTION_INSET)
+    Box(Modifier.fillMaxWidth()) {
+        GlassActionSurface(
+            modifier = Modifier.matchParentSize(),
+            shape = shape,
+            dockBody = true,
+            elevation = 3.dp
+        )
+        Column(
+            modifier = Modifier.fillMaxWidth().clip(shape).then(contentModifier),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun SettingsActionRow(
+    label: String,
+    enabled: Boolean,
+    isSaving: Boolean,
+    onClick: () -> Unit
+) {
     val color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f)
     Row(
         modifier = Modifier.fillMaxWidth()
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled && !isSaving, role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -232,23 +283,33 @@ private fun <T> SettingsOptionGroup(
     options: List<Pair<T, String>>,
     enabled: Boolean,
     onSelect: (T) -> Unit,
-    note: String? = null
+    note: String? = null,
+    optionEnabled: (T) -> Boolean = { true }
 ) {
+    val dark = isSystemInDarkTheme()
+    val accent = if (dark) MaterialTheme.colorScheme.primary else Color(0xFF315DAB)
+    val selectionShape = RoundedCornerShape(SETTINGS_SELECTION_RADIUS)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-        ) {
-            Column(Modifier.selectableGroup()) {
-                options.forEachIndexed { index, (value, label) ->
-                    val checked = selected == value
+        SettingsGlassGroup(contentModifier = Modifier.selectableGroup()) {
+            options.forEachIndexed { index, (value, label) ->
+                val checked = selected == value
+                val available = optionEnabled(value)
+                val rowEnabled = enabled && available
+                Box(Modifier.fillMaxWidth()) {
+                    if (checked && available) {
+                        Box(
+                            Modifier.matchParentSize()
+                                .padding(SETTINGS_SELECTION_INSET)
+                                .background(glassSelectionBrush(accent, dark), selectionShape)
+                                .border(0.75.dp, accent.copy(alpha = 0.16f), selectionShape)
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth()
                             .selectable(
                                 selected = checked,
-                                enabled = enabled,
+                                enabled = rowEnabled,
                                 role = Role.RadioButton,
                                 onClick = { onSelect(value) }
                             )
@@ -258,19 +319,38 @@ private fun <T> SettingsOptionGroup(
                         Text(
                             label,
                             modifier = Modifier.weight(1f),
-                            color = if (checked) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface,
+                            color = when {
+                                !available -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                checked -> accent
+                                else -> MaterialTheme.colorScheme.onSurface
+                            },
                             fontWeight = if (checked) FontWeight.Medium else FontWeight.Normal,
                             style = MaterialTheme.typography.bodyLarge
                         )
-                        RadioButton(selected = checked, onClick = null, enabled = enabled)
-                    }
-                    if (index < options.lastIndex) {
-                        HorizontalDivider(
-                            Modifier.padding(horizontal = 16.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        RadioButton(
+                            selected = checked,
+                            onClick = null,
+                            enabled = rowEnabled,
+                            // Preserve normal colors during a background
+                            // settings write. Truly unavailable options (pinch
+                            // in 3D mode) still use disabled colors.
+                            colors = if (available) {
+                                RadioButtonDefaults.colors(
+                                    selectedColor = accent,
+                                    disabledSelectedColor = accent,
+                                    disabledUnselectedColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                RadioButtonDefaults.colors()
+                            }
                         )
                     }
+                }
+                if (index < options.lastIndex) {
+                    HorizontalDivider(
+                        Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
                 }
             }
         }

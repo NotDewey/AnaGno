@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.comicreader.app.data.preferences.GlobalReaderSettings
 import com.comicreader.app.data.preferences.ReaderPreferences
+import com.comicreader.app.data.preferences.withCompatibleZoom
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -42,13 +43,14 @@ class SettingsViewModel @Inject constructor(
 
     fun update(settings: GlobalReaderSettings) {
         val previous = _uiState.value
-        if (previous.settings == null || previous.isSaving || previous.settings == settings) return
-        _uiState.value = previous.copy(isSaving = true, error = null)
+        val compatible = settings.withCompatibleZoom()
+        if (previous.settings == null || previous.isSaving || previous.settings == compatible) return
+        // Publish both selections immediately. Roll back both if saving fails.
+        _uiState.value = previous.copy(settings = compatible, isSaving = true, error = null)
         viewModelScope.launch {
             try {
-                // Show the new selection only after DataStore has committed it.
-                preferences.saveGlobalSettings(settings)
-                _uiState.value = SettingsUiState(settings = settings)
+                preferences.saveGlobalSettings(compatible)
+                _uiState.value = SettingsUiState(settings = compatible)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {

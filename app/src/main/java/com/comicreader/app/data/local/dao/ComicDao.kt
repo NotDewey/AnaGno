@@ -46,6 +46,15 @@ interface ComicDao {
     @Update
     suspend fun update(comic: ComicEntity)
 
+    // Re-import updates only source metadata, never the user's title, rating,
+    // favorite status or reading history (which may be changing concurrently).
+    @Query(
+        "UPDATE comics SET coverPagePath = :coverPath, pageCount = :pageCount, " +
+                "lastReadPage = MIN(MAX(lastReadPage, 0), MAX(:pageCount - 1, 0)) " +
+                "WHERE id = :comicId"
+    )
+    suspend fun refreshImportMetadata(comicId: Long, coverPath: String, pageCount: Int)
+
     @Query("UPDATE comics SET lastReadPage = :page, dateLastOpened = :openedAt WHERE id = :comicId")
     suspend fun updateProgress(comicId: Long, page: Int, openedAt: Long = System.currentTimeMillis())
 

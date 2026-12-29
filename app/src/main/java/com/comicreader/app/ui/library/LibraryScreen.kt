@@ -15,7 +15,6 @@ import coil.imageLoader
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-import com.comicreader.app.ui.components.liquidAction
 import com.comicreader.app.ui.navigation.rememberComicOpeningSource
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -59,13 +59,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.RemoveCircleOutline
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -80,7 +80,6 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Outline
@@ -89,28 +88,29 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.PanelAnalysisProgress
 import com.comicreader.app.ui.components.ContextualDockAction
-import com.comicreader.app.ui.components.SearchPill
+import com.comicreader.app.ui.components.GlassActionIconButton
+import com.comicreader.app.ui.components.GlassActionTextButton
+import com.comicreader.app.ui.components.GlassSearchHeader
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Settings as OutlinedSettings
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.ViewList
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import com.comicreader.app.ui.components.comicReaderDockShade
+import com.comicreader.app.ui.components.glassRim
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -230,6 +230,7 @@ fun LibraryScreen(
     onManagementRequestHandled: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
+    val duplicateImport by viewModel.pendingDuplicateImport.collectAsState()
     SideEffect {
         if (state.hasLoadedLibrary) {
             LibraryStartupMetrics.mark("data_composed", "comics=${state.totalLibraryCount}")
@@ -250,7 +251,6 @@ fun LibraryScreen(
     var showDeleteConfirmation by remember { mutableStateOf(false) }
     var showRemoveFromContinueConfirmation by remember { mutableStateOf(false) }
     var showFinishConfirmation by remember { mutableStateOf(false) }
-    var showSortSheet by rememberSaveable { mutableStateOf(false) }
 
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
@@ -332,7 +332,6 @@ fun LibraryScreen(
     }
     val latestUpdateColumns by rememberUpdatedState(updateColumns)
     val latestColumns by rememberUpdatedState(gridColumns)
-    val searchFocus = remember { FocusRequester() }
 
     val isLibraryEditing = editMode == EDIT_LIBRARY
     val isContinueReadingEditing = editMode == EDIT_CONTINUE_READING
@@ -457,6 +456,42 @@ fun LibraryScreen(
         }
     }
 
+    duplicateImport?.let { duplicate ->
+        AlertDialog(
+            onDismissRequest = { viewModel.resolveDuplicateImport(duplicate, false) },
+            title = { Text("Comic already in your library") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(duplicate.existingComic.title, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (duplicate.sameSource) {
+                            "You've already imported this file. Would you like to add another copy to your Library? The new entry will have its own reading progress."
+                        } else {
+                            "The selected file has the same content as this comic. Import it again as a separate entry?"
+                        }
+                    )
+                    if (!duplicate.sameSource) {
+                        Text(
+                            duplicate.fileName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.resolveDuplicateImport(duplicate, true) }) {
+                    Text("Import again")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.resolveDuplicateImport(duplicate, false) }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     renameTarget?.let { comic ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
@@ -556,15 +591,22 @@ fun LibraryScreen(
 
     if (showFinishConfirmation) {
         val itemCount = selectedContinueReadingComics.size
+        val markUnfinished = singleActionTarget?.isFinished == true
 
         AlertDialog(
             onDismissRequest = { showFinishConfirmation = false; singleActionTarget = null },
             title = {
-                Text(if (itemCount == 1) "Mark comic as finished?" else "Mark comics as finished?")
+                Text(when {
+                    markUnfinished -> "Mark comic as unfinished?"
+                    itemCount == 1 -> "Mark comic as finished?"
+                    else -> "Mark comics as finished?"
+                })
             },
             text = {
                 Text(
-                    if (itemCount == 1) {
+                    if (markUnfinished) {
+                        "Its Library cover will return to color. Your saved reading progress and rating will be kept."
+                    } else if (itemCount == 1) {
                         "It will leave Continue Reading and its Library cover will become black and white. You can rate it later."
                     } else {
                         "These $itemCount comics will leave Continue Reading and their Library covers will become black and white. You can rate them later."
@@ -574,12 +616,16 @@ fun LibraryScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.markFinished(selectedContinueReadingComics)
+                        if (markUnfinished) {
+                            viewModel.markUnfinished(selectedContinueReadingComics)
+                        } else {
+                            viewModel.markFinished(selectedContinueReadingComics)
+                        }
                         showFinishConfirmation = false
                         leaveEditMode()
                     },
                     enabled = selectedContinueReadingComics.isNotEmpty()
-                ) { Text("Mark finished") }
+                ) { Text(if (markUnfinished) "Mark unfinished" else "Mark finished") }
             },
             dismissButton = {
                 TextButton(onClick = { showFinishConfirmation = false; singleActionTarget = null }) { Text("Cancel") }
@@ -599,7 +645,7 @@ fun LibraryScreen(
                 renameTarget = comic
                 renameText = comic.title
             },
-            onFinish = {
+            onToggleFinished = {
                 detailsId = null
                 singleActionTarget = comic
                 showFinishConfirmation = true
@@ -615,72 +661,6 @@ fun LibraryScreen(
                 showDeleteConfirmation = true
             }
         )
-    }
-
-    if (showSortSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showSortSheet = false }
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 28.dp)
-            ) {
-                Text(
-                    text = "Sort comics",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-                )
-
-                LibrarySortOption.values().forEach { option ->
-                    ListItem(
-                        headlineContent = { Text(option.label) },
-                        leadingContent = {
-                            RadioButton(
-                                selected = sortOption == option,
-                                onClick = null
-                            )
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { viewModel.setSortOption(option) }
-                    )
-                }
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 8.dp)
-                )
-
-                Text(
-                    text = "Order",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-                )
-
-                val labels = sortOrderLabels(sortOption)
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilterChip(
-                        selected = !sortDescending,
-                        onClick = { viewModel.setSortDescending(false) },
-                        label = { Text(labels.first) }
-                    )
-
-                    FilterChip(
-                        selected = sortDescending,
-                        onClick = { viewModel.setSortDescending(true) },
-                        label = { Text(labels.second) }
-                    )
-                }
-            }
-        }
     }
 
     Scaffold(
@@ -746,30 +726,16 @@ fun LibraryScreen(
                 .fillMaxSize()
         ) {
             if (!isEditing) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Library", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp),
-                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    FilledTonalIconButton(modifier = Modifier.liquidAction(depth = false), colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB),
-                        contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White
-                    ), onClick = {
-                        searchExpanded = !searchExpanded
-                        if (!searchExpanded) viewModel.onSearchQueryChanged("")
-                    }) { Icon(if (searchExpanded) Icons.Default.Close else Icons.Default.Search,
-                        contentDescription = if (searchExpanded) "Close search" else "Search library") }
-                    SettingsGearButton(onClick = onOpenSettings)
-                }
-                if (searchExpanded) {
-                    SearchPill(query = state.searchQuery, onQueryChange = viewModel::onSearchQueryChanged,
-                        placeholder = "Search by title or series",
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                            .focusRequester(searchFocus))
-                    LaunchedEffect(Unit) { searchFocus.requestFocus() }
-                }
+                GlassSearchHeader(
+                    title = "Library",
+                    query = state.searchQuery,
+                    onQueryChange = viewModel::onSearchQueryChanged,
+                    searchExpanded = searchExpanded,
+                    onSearchExpandedChange = { searchExpanded = it },
+                    placeholder = "Search by title or series",
+                    searchDescription = "Search library",
+                    trailing = { SettingsGearButton(onClick = onOpenSettings) }
+                )
             }
 
             if (state.isImporting) {
@@ -870,17 +836,19 @@ fun LibraryScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.primary else Color.Black), onClick = { showSortSheet = true }) {
-                                Text(sortOption.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.width(4.dp))
-                                Icon(
-                                    Icons.Default.KeyboardArrowDown,
-                                    contentDescription = "Sort comics",
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            IconButton(onClick = { listView = !listView; layoutPrefs.edit().putBoolean("list_view", listView).apply() }) {
+                            LibrarySortDropdown(
+                                sortOption = sortOption,
+                                sortDescending = sortDescending,
+                                onSortOption = viewModel::setSortOption,
+                                onSortDescending = viewModel::setSortDescending
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            GlassActionIconButton(
+                                onClick = {
+                                    listView = !listView
+                                    layoutPrefs.edit().putBoolean("list_view", listView).apply()
+                                }
+                            ) {
                                 Icon(if (listView) Icons.Default.GridView else Icons.Default.ViewList,
                                     contentDescription = if (listView) "Grid view" else "List view",
                                     tint = MaterialTheme.colorScheme.onSurface)
@@ -975,7 +943,8 @@ private fun SettingsGearButton(onClick: () -> Unit) {
     )
     val background by animateColorAsState(
         targetValue = if (active) {
-            if (isSystemInDarkTheme()) Color(0xFFA5ABB4) else Color(0xFFB8BDC5)
+            (if (isSystemInDarkTheme()) Color(0xFFA5ABB4) else Color(0xFFB8BDC5))
+                .copy(alpha = 0.85f)
         } else Color.Transparent,
         animationSpec = tween(durationMillis = 125),
         label = "Settings pressed background"
@@ -986,8 +955,9 @@ private fun SettingsGearButton(onClick: () -> Unit) {
         label = "Settings pressed tint"
     )
 
-    IconButton(
+    GlassActionIconButton(
         interactionSource = interactionSource,
+        overlayColor = background,
         enabled = !opening,
         onClick = {
             // Accept one tap, finish the turn, then enter Settings.
@@ -999,7 +969,7 @@ private fun SettingsGearButton(onClick: () -> Unit) {
                         rotation.animateTo(
                             targetValue = rotation.value + 90f,
                             animationSpec = tween(
-                                durationMillis = 275,
+                                durationMillis = 375,
                                 easing = FastOutSlowInEasing
                             )
                         )
@@ -1011,46 +981,28 @@ private fun SettingsGearButton(onClick: () -> Unit) {
             }
         }
     ) {
+        // Rotate both variants together and crossfade the fill in on press.
         Box(
-            modifier = Modifier.size(40.dp).background(background, CircleShape),
-            contentAlignment = Alignment.Center
+            modifier = Modifier.size(24.dp)
+                .graphicsLayer { rotationZ = rotation.value }
         ) {
-            // Rotate both variants together and crossfade the fill in on press.
-            Box(
-                modifier = Modifier.size(24.dp)
-                    .graphicsLayer { rotationZ = rotation.value }
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.OutlinedSettings,
-                    contentDescription = "Settings",
-                    tint = gearTint,
-                    modifier = Modifier.matchParentSize()
-                        .graphicsLayer { alpha = 1f - fillProgress.value }
-                )
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = null,
-                    tint = gearTint,
-                    modifier = Modifier.matchParentSize()
-                        .graphicsLayer { alpha = fillProgress.value }
-                )
-            }
+            Icon(
+                imageVector = Icons.Outlined.OutlinedSettings,
+                contentDescription = "Settings",
+                tint = gearTint,
+                modifier = Modifier.matchParentSize()
+                    .graphicsLayer { alpha = 1f - fillProgress.value }
+            )
+            Icon(
+                imageVector = Icons.Default.Settings,
+                contentDescription = null,
+                tint = gearTint,
+                modifier = Modifier.matchParentSize()
+                    .graphicsLayer { alpha = fillProgress.value }
+            )
         }
     }
 }
-
-private fun sortOrderLabels(
-    option: LibrarySortOption
-): Pair<String, String> =
-    when (option) {
-        LibrarySortOption.DATE_ADDED -> "Oldest first" to "Newest first"
-        LibrarySortOption.TITLE -> "A → Z" to "Z → A"
-        LibrarySortOption.LAST_OPENED -> "Least recent" to "Most recent"
-        LibrarySortOption.READING_PROGRESS -> "Least progress" to "Most progress"
-        LibrarySortOption.PAGE_COUNT -> "Fewest pages" to "Most pages"
-        LibrarySortOption.FILE_SIZE -> "Smallest first" to "Largest first"
-        LibrarySortOption.RATING -> "Lowest rated" to "Highest rated"
-    }
 
 @Composable
 private fun SectionHeader(
@@ -1111,7 +1063,7 @@ private fun ContinueReadingRow(
                     isSelected = comic.id in selectedIds,
                     enabled = enabled,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { onComicClick(comic) },
+                    onResume = { onComicClick(comic) },
                     onToggleSelection = { onToggleSelection(comic.id) },
                     onLongPress = { onLongPress(comic.id) }
                 )
@@ -1133,6 +1085,26 @@ private fun ContinueReadingRow(
     }
 }
 
+/** The same satin finish on Continue Reading and Comic details. */
+private fun Modifier.comicCardGlass(shape: Shape, dark: Boolean): Modifier {
+    val fill = if (dark) {
+        Brush.linearGradient(
+            colors = listOf(Color(0xFF323337), Color(0xFF2B2C30), Color(0xFF242529))
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE))
+        )
+    }
+    val rim = if (dark) glassRim(dark = true) else Brush.linearGradient(
+        colors = listOf(Color.White.copy(alpha = 0.85f), Color(0xFFD2D3D7))
+    )
+    return this
+        .shadow(3.dp, shape, clip = false)
+        .background(fill, shape)
+        .border(1.dp, rim, shape)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ContinueReadingCard(
@@ -1141,7 +1113,7 @@ private fun ContinueReadingCard(
     isSelected: Boolean,
     enabled: Boolean,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit,
+    onResume: () -> Unit,
     onToggleSelection: () -> Unit,
     onLongPress: () -> Unit
 ) {
@@ -1154,6 +1126,38 @@ private fun ContinueReadingCard(
         label = "Edit press feedback"
     )
     val editHaptics = LocalHapticFeedback.current
+    val latestLongPress by rememberUpdatedState(onLongPress)
+    // In normal reading, the card itself has no click/open action. Let
+    // Resume own its own tap; a hold on the rest of the card opens details.
+    // Edit mode retains the original full-card selection behavior.
+    val cardInput = when {
+        isEditing -> Modifier.combinedClickable(
+            interactionSource = editInteraction,
+            indication = androidx.compose.foundation.LocalIndication.current,
+            enabled = enabled,
+            onClick = onToggleSelection,
+            onLongClick = {
+                editHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                latestLongPress()
+            }
+        )
+        enabled -> Modifier
+            .pointerInput(comic.id, editHaptics) {
+                detectTapGestures(
+                    onLongPress = {
+                        editHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        latestLongPress()
+                    }
+                )
+            }
+            .semantics {
+                onLongClick(label = "Comic details") {
+                    latestLongPress()
+                    true
+                }
+            }
+        else -> Modifier
+    }
 
     val progress = comic.readingProgress()
     val currentPage = if (comic.pageCount > 0) {
@@ -1163,43 +1167,20 @@ private fun ContinueReadingCard(
     }
     val cardShape = RoundedCornerShape(18.dp)
     val coverShape = RoundedCornerShape(12.dp)
-    // A light-only satin glass surface; preserve the existing dark dock tint.
     val colors = MaterialTheme.colorScheme
     val darkTheme = isSystemInDarkTheme()
-    val dockShade = if (darkTheme) {
-        Color.White.copy(alpha = 0.025f).compositeOver(
-            colors.surface.copy(alpha = 0.42f).compositeOver(
-                colors.surface.copy(alpha = 0.74f)
-            )
-        )
-    } else {
-        Color.Transparent
-    }
-    val lightGlass = Brush.linearGradient(
-        colors = listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE))
-    )
-    val lightRim = Brush.linearGradient(
-        colors = listOf(Color.White.copy(alpha = 0.85f), Color(0xFFD2D3D7))
-    )
 
     Card(
         modifier = modifier
-            .graphicsLayer { scaleX = editScale; scaleY = editScale }
+            .graphicsLayer {
+                // Never transform the Resume hit target by pressing its parent.
+                val scale = if (isEditing) editScale else 1f
+                scaleX = scale
+                scaleY = scale
+            }
             .heightIn(min = 144.dp)
-            .then(
-                if (!darkTheme) Modifier
-                    .shadow(3.dp, cardShape, clip = false)
-                    .background(lightGlass, cardShape)
-                    .border(1.dp, lightRim, cardShape)
-                else Modifier
-            )
-            .combinedClickable(interactionSource = editInteraction, indication = androidx.compose.foundation.LocalIndication.current,
-                enabled = enabled,
-                onClick = {
-                    if (isEditing) onToggleSelection() else opening.open(onClick)
-                },
-                onLongClick = { editHaptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() }
-            )
+            .comicCardGlass(cardShape, darkTheme)
+            .then(cardInput)
             .then(
                 if (isSelected) {
                     Modifier.border(
@@ -1212,9 +1193,11 @@ private fun ContinueReadingCard(
                 }
             ),
         shape = cardShape,
-        colors = if (darkTheme) CardDefaults.cardColors(containerColor = dockShade)
-        else CardDefaults.cardColors(containerColor = Color.Transparent, contentColor = colors.onSurface),
-        border = if (darkTheme) androidx.compose.foundation.BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.5f)) else null
+        colors = CardDefaults.cardColors(
+            containerColor = Color.Transparent,
+            contentColor = colors.onSurface
+        ),
+        border = null
     ) {
         Row(
             modifier = Modifier
@@ -1296,9 +1279,14 @@ private fun ContinueReadingCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (!isEditing) {
-                    FilledTonalButton(colors = ButtonDefaults.filledTonalButtonColors(containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB), contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White), onClick = { opening.open(onClick) }, enabled = enabled,
-                        modifier = Modifier.align(Alignment.End).liquidAction(enabled = enabled, depth = false, haptic = false),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)) {
+                    val resumeInteraction = remember { MutableInteractionSource() }
+                    GlassActionTextButton(
+                        onClick = { opening.open(onResume) },
+                        enabled = enabled,
+                        interactionSource = resumeInteraction,
+                        modifier = Modifier.align(Alignment.End),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                    ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Resume")
@@ -1751,7 +1739,7 @@ internal fun ComicDetailsSheet(
     onRead: () -> Unit,
     onFavorite: () -> Unit,
     onRename: () -> Unit,
-    onFinish: () -> Unit,
+    onToggleFinished: () -> Unit,
     onRemoveFromContinue: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1759,10 +1747,16 @@ internal fun ComicDetailsSheet(
     val colors = MaterialTheme.colorScheme
     val dark = isSystemInDarkTheme()
     val shape = RoundedCornerShape(20.dp)
+    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     val progress = if (comic.isFinished) 1f else if (comic.dateLastOpened == null && comic.lastReadPage == 0) 0f else comic.readingProgress()
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = colors.surface,
+        // Do not draw a rim on the modal modifier: it can be positioned
+        // outside the sliding sheet and leave a horizontal line on screen.
+        shape = sheetShape,
+        containerColor = if (dark) Color(0xFF26272A) else Color(0xFFF0F1F3),
+        contentColor = colors.onSurface,
+        tonalElevation = 0.dp,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
@@ -1770,10 +1764,10 @@ internal fun ComicDetailsSheet(
             Text("Comic details", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(16.dp))
             Row(
-                Modifier.fillMaxWidth().clip(shape)
-                    .then(if (dark) Modifier.background(comicReaderDockShade()) else Modifier.background(
-                        Brush.linearGradient(listOf(Color(0xFFFAFAFA), Color(0xFFE1E3E6), Color(0xFFD6D8DE)))))
-                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), shape).padding(14.dp),
+                Modifier.fillMaxWidth()
+                    .comicCardGlass(shape, dark)
+                    .clip(shape)
+                    .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AsyncImage(model = comic.coverPagePath, contentDescription = comic.title,
@@ -1789,7 +1783,7 @@ internal fun ComicDetailsSheet(
                     Spacer(Modifier.height(10.dp))
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape))
                     Spacer(Modifier.height(10.dp))
-                    FilledTonalButton(colors = ButtonDefaults.filledTonalButtonColors(containerColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.secondaryContainer else Color(0xFF315DAB), contentColor = if (isSystemInDarkTheme()) MaterialTheme.colorScheme.onSecondaryContainer else Color.White), onClick = { opening.open(onRead) }, modifier = Modifier.liquidAction(depth = false, haptic = false)) {
+                    GlassActionTextButton(onClick = { opening.open(onRead) }) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(if (progress == 0f) "Read" else if (comic.isFinished) "Open" else "Resume")
@@ -1800,9 +1794,16 @@ internal fun ComicDetailsSheet(
             ComicDetailsAction(if (comic.isFavorite) "Remove from favorites" else "Add to favorites",
                 if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, onFavorite)
             ComicDetailsAction("Rename comic", Icons.Default.Edit, onRename)
-            if (!comic.isFinished) ComicDetailsAction("Mark as finished", Icons.Default.CheckCircle, onFinish)
+            ComicDetailsAction(
+                if (comic.isFinished) "Mark as unfinished" else "Mark as finished",
+                if (comic.isFinished) Icons.Outlined.CheckCircle else Icons.Default.CheckCircle,
+                onToggleFinished
+            )
             if (inContinueReading) ComicDetailsAction("Remove from Continue Reading", Icons.Default.RemoveCircleOutline, onRemoveFromContinue)
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            HorizontalDivider(
+                Modifier.padding(vertical = 8.dp),
+                color = colors.onSurface.copy(alpha = 0.12f)
+            )
             ComicDetailsAction("Remove from library", Icons.Default.Delete, onDelete, colors.error)
         }
     }

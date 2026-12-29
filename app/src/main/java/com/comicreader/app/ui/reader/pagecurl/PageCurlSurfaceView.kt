@@ -86,6 +86,55 @@ internal class PageCurlSurfaceView(
     private var tapPageNavigation = false
     private var tapMoved = false
 
+    // Delay a single tap until it can no longer become a double tap.
+    // Swipe curls still start immediately once drag slop is crossed.
+    private data class PendingTap(
+        val token: Int?,
+        val key: String?,
+        val x: Float,
+        val y: Float,
+        val upTime: Long
+    )
+
+    private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat()
+    private var pendingTap: PendingTap? = null
+    private var secondTapCandidate = false
+    private var zoomInputBlocked = false
+    private var onDoubleTap: ((PageBitmap, Float, Float) -> Boolean)? = null
+    private val confirmSingleTap = Runnable {
+        val tap = pendingTap
+        pendingTap = null
+        if (tap != null && isAttachedToWindow && !zoomInputBlocked &&
+            !touchArmed && phase == TurnPhase.IDLE &&
+            tap.token == appliedPages?.currentToken
+        ) {
+            dispatchSingleTap(tap.x)
+        }
+    }
+
+    private fun cancelPendingTap() {
+        removeCallbacks(confirmSingleTap)
+        pendingTap = null
+    }
+
+    private fun dispatchSingleTap(x: Float) {
+        performClick()
+        val fraction = x / width.coerceAtLeast(1)
+        if (fraction in 0.25f..0.75f) {
+            onMiddleTap?.invoke()
+        } else if (tapPageNavigation) {
+            val side = if (fraction < 0.25f) CurlSide.LEFT_EDGE else CurlSide.RIGHT_EDGE
+            val targetToken = targetTokenFor(side)
+            if (appliedPages?.current != null &&
+                targetToken != null && targetBitmapFor(side) != null
+            ) {
+                // Same generation, texture lock, and two-frame commit as swipe.
+                beginLockedTurn(side, targetToken)
+                animateCurl(side, 1f, true, activeGeneration)
+            }
+        }
+    }
+
     init {
         /*
          * TextureView participates in the normal View/Compose composition
@@ -194,17 +243,23 @@ internal class PageCurlSurfaceView(
             "phase ${phase} -> $newPhase ($reason) " +
                     "activeGeneration=$activeGeneration expectedCommittedToken=$expectedCommittedToken"
         )
+        if (newPhase != TurnPhase.IDLE) cancelPendingTap()
         phase = newPhase
     }
 
     fun setCallbacks(
         onTurnCommitted: (targetToken: Int, generation: Long) -> Unit,
         onMiddleTap: () -> Unit,
+        onDoubleTap: (PageBitmap, Float, Float) -> Boolean,
+        zoomInputBlocked: Boolean,
         tapPageNavigation: Boolean = false
     ) {
         this.onTurnCommitted = onTurnCommitted
         this.onMiddleTap = onMiddleTap
+        this.onDoubleTap = onDoubleTap
         this.tapPageNavigation = tapPageNavigation
+        if (zoomInputBlocked) cancelPendingTap()
+        this.zoomInputBlocked = zoomInputBlocked
     }
 
     fun setPages(
@@ -293,13 +348,30 @@ internal class PageCurlSurfaceView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // The zoom overlay owns gestures until zoom-out finishes. Guard
+        // against touches arriving before its first Compose frame as well.
+        if (zoomInputBlocked) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val firstTap = pendingTap
+                cancelPendingTap()
+                secondTapCandidate = false
                 if (phase != TurnPhase.IDLE) {
                     touchArmed = false
                     return true
                 }
 
+                if (firstTap != null &&
+                    firstTap.token == appliedPages?.currentToken &&
+                    firstTap.key == appliedPages?.current?.key
+                ) {
+                    val elapsed = event.eventTime - firstTap.upTime
+                    val dx = event.x - firstTap.x
+                    val dy = event.y - firstTap.y
+                    secondTapCandidate =
+                        elapsed in 0L..ViewConfiguration.getDoubleTapTimeout().toLong() &&
+                        dx * dx + dy * dy <= doubleTapSlop * doubleTapSlop
+                }
                 animator?.cancel()
                 downX = event.x
                 downY = event.y
@@ -324,12 +396,10 @@ internal class PageCurlSurfaceView(
                 val dx = event.x - downX
                 val dy = event.y - downY
 
-                // Tap mode must not start a drag curl or interpret a swipe
-                // that returns to its origin as a tap.
-                if (tapPageNavigation && phase == TurnPhase.IDLE) {
-                    if (abs(dx) + abs(dy) > touchSlop * 1.5f) tapMoved = true
-                    return true
-                }
+                // A drag that returns to its origin is not a tap in either
+                // navigation mode. A genuine swipe is still immediate.
+                if (abs(dx) + abs(dy) > touchSlop * 1.5f) tapMoved = true
+                if (tapPageNavigation && phase == TurnPhase.IDLE) return true
 
                 if (phase == TurnPhase.IDLE) {
                     if (
@@ -401,13 +471,21 @@ internal class PageCurlSurfaceView(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (tapPageNavigation) {
-                    if (phase == TurnPhase.IDLE) tapMoved = true
-                    return true
+                // 3D zoom is double-tap only. A second finger must never
+                // start another turn or count as a tap.
+                cancelPendingTap()
+                secondTapCandidate = false
+                tapMoved = true
+                touchArmed = false
+                if (phase == TurnPhase.DRAGGING) {
+                    activeSide?.let { side ->
+                        animateCurl(side, 0f, false, activeGeneration)
+                    }
                 }
-                // Preserve the pre-existing multi-touch handling in swipe mode.
-                return super.onTouchEvent(event)
+                return true
             }
+
+            MotionEvent.ACTION_POINTER_UP -> return true
 
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
@@ -433,22 +511,21 @@ internal class PageCurlSurfaceView(
                     }
                 } else if (phase == TurnPhase.IDLE && touchArmed) {
                     val moved = abs(event.x - downX) + abs(event.y - downY)
-                    if (moved <= touchSlop * 1.5f && !tapMoved) {
-                        performClick()
-                        val fraction = event.x / width.coerceAtLeast(1)
-                        if (fraction in 0.25f..0.75f) {
-                            onMiddleTap?.invoke()
-                        } else if (tapPageNavigation) {
-                            val side = if (fraction < 0.25f) CurlSide.LEFT_EDGE else CurlSide.RIGHT_EDGE
-                            val targetToken = targetTokenFor(side)
-                            if (appliedPages?.current != null &&
-                                targetToken != null && targetBitmapFor(side) != null
-                            ) {
-                                // Use the exact same generation, texture lock,
-                                // animation and two-frame commit as a swipe.
-                                beginLockedTurn(side, targetToken)
-                                animateCurl(side, 1f, true, activeGeneration)
-                            }
+                    if (moved <= touchSlop * 1.5f && !tapMoved &&
+                        event.eventTime - event.downTime <= ViewConfiguration.getLongPressTimeout()
+                    ) {
+                        val current = appliedPages?.current
+                        val openedZoom = secondTapCandidate && current != null &&
+                            onDoubleTap?.invoke(current, event.x, event.y) == true
+                        if (openedZoom) {
+                            // Lock immediately, not one Compose frame later.
+                            zoomInputBlocked = true
+                        } else {
+                            pendingTap = PendingTap(
+                                appliedPages?.currentToken, current?.key,
+                                event.x, event.y, event.eventTime
+                            )
+                            postDelayed(confirmSingleTap, ViewConfiguration.getDoubleTapTimeout().toLong())
                         }
                     }
                 }
@@ -458,6 +535,7 @@ internal class PageCurlSurfaceView(
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                cancelPendingTap()
                 if (phase == TurnPhase.DRAGGING) {
                     activeSide?.let { side ->
                         animateCurl(
@@ -477,6 +555,7 @@ internal class PageCurlSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        cancelPendingTap()
         clearOpeningFrameWatch()
         animator?.cancel()
         velocityTracker?.recycle()
@@ -894,6 +973,10 @@ internal class PageCurlSurfaceView(
             appliedPages?.currentToken !=
                     pageSet.currentToken
 
+        if (tokenChanged || appliedPages?.current?.key != pageSet.current?.key) {
+            cancelPendingTap()
+            secondTapCandidate = false
+        }
         appliedPages = pageSet
 
         if (HIGH_FREQUENCY_DIAGNOSTICS) {
@@ -936,6 +1019,7 @@ internal class PageCurlSurfaceView(
 
     private fun finishTouchTracking() {
         touchArmed = false
+        secondTapCandidate = false
         velocityTracker?.recycle()
         velocityTracker = null
         parent?.requestDisallowInterceptTouchEvent(false)

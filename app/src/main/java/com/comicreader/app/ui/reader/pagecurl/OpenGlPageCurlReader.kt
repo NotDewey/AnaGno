@@ -25,6 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
@@ -159,6 +160,11 @@ fun OpenGlPageCurlReader(
         // One identity per physical page and exact decoding viewport, independent
         // of its temporary current/left/right role.
         val currentDecodeKey = pageDecodeKey(currentPage, displayedPage, requestedWidth, requestedHeight)
+        // A page jump, source replacement, or viewport change immediately
+        // discards the overlay rather than showing stale artwork.
+        var zoomSession by remember(displayedPage, currentDecodeKey, requestedWidth, requestedHeight) {
+            mutableStateOf<PageCurlZoomSession?>(null)
+        }
         val leftDecodeKey = pageDecodeKey(swipeLeftPage, swipeLeftIndex, requestedWidth, requestedHeight)
         val rightDecodeKey = pageDecodeKey(swipeRightPage, swipeRightIndex, requestedWidth, requestedHeight)
         val activeDecodeKeys = listOfNotNull(currentDecodeKey, leftDecodeKey, rightDecodeKey).distinct()
@@ -271,6 +277,19 @@ fun OpenGlPageCurlReader(
                         }
                     },
                     onMiddleTap = onToggleControls,
+                    onDoubleTap = { page, x, y ->
+                        if (page.token == displayedPage &&
+                            page.key == currentPage?.localPath &&
+                            currentPage?.ref?.index == displayedPage &&
+                            !page.bitmap.isRecycled
+                        ) {
+                            zoomSession = PageCurlZoomSession(page, Offset(x, y))
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    zoomInputBlocked = zoomSession != null,
                     tapPageNavigation = pageNavigation == PageNavigation.TAP_EDGES
                 )
 
@@ -450,6 +469,15 @@ fun OpenGlPageCurlReader(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        zoomSession?.let { session ->
+            PageCurlZoomOverlay(
+                session = session,
+                viewportWidth = requestedWidth,
+                viewportHeight = requestedHeight,
+                onDismiss = { zoomSession = null }
+            )
+        }
 
         if (
             currentPageBitmap == null &&

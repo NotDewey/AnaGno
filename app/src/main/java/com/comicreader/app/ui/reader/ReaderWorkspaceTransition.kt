@@ -83,6 +83,7 @@ internal fun ReaderWorkspaceTransition(
     onPreviewPageNeeded: (Int) -> Unit,
     onScrubberCommit: (Int) -> Unit,
     onJumpToPage: (Int) -> Unit,
+    scrubberActive: Boolean,
     externalTargetPage: Int?,
     onExternalTargetReady: (Int) -> Unit,
     onCurrentPageTap: () -> Unit,
@@ -251,19 +252,15 @@ internal fun ReaderWorkspaceTransition(
                 onExternalTargetReady =
                     onExternalTargetReady,
                 onPageTap = { pageIndex ->
-                    if (
-                        pageIndex !=
-                        currentPage
-                    ) {
-                        onJumpToPage(
-                            pageIndex
-                        )
+                    // A preview covers the carousel; don't navigate to a
+                    // hidden card until the final slider handoff is complete.
+                    if (!scrubberActive) {
+                        if (pageIndex != currentPage) onJumpToPage(pageIndex)
+                        onCurrentPageTap()
                     }
-
-                    onCurrentPageTap()
                 },
                 userScrollEnabled =
-                    visible &&
+                    visible && !scrubberActive &&
                             controlsProgress >=
                             0.98f,
                 modifier = Modifier

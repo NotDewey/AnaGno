@@ -67,9 +67,6 @@ import com.comicreader.app.ui.library.LibraryViewModel
 import com.comicreader.app.ui.ratings.RatingsScreen
 import com.comicreader.app.ui.reader.ReaderScreen
 import com.comicreader.app.ui.settings.SettingsScreen
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.haze
 
 // V3.7 compares the library grid with the original 24 dp glass in BOTH modes.
 private const val GRID_MODE_EXTRA = "anagno_diagnostic_grid_mode"
@@ -266,38 +263,6 @@ fun ComicReaderNavHost(
                 0.dp
             }
 
-        val hazeState =
-            remember {
-                HazeState()
-            }
-
-        val sourceModifier =
-            if (
-                showBottomDock
-            ) {
-                Modifier.haze(
-                    state =
-                        hazeState,
-                    style =
-                        HazeStyle(
-                            tint =
-                                MaterialTheme
-                                    .colorScheme
-                                    .surface
-                                    .copy(
-                                        alpha =
-                                            0.58f
-                                    ),
-                            blurRadius =
-                                24.dp,
-                            noiseFactor =
-                                0.035f
-                        )
-                )
-            } else {
-                Modifier
-            }
-
         Box(
             modifier =
                 Modifier.fillMaxSize()
@@ -319,14 +284,8 @@ fun ComicReaderNavHost(
                 }
             }
 
-            /*
-             * The Haze source is restricted to the actual app-content area
-             * above the system navigation bar. This prevents the light
-             * navigation-bar boundary from being sampled into the glass dock.
-             *
-             * The floating dock remains a sibling outside this source, so its
-             * icons and selection animation stay sharp.
-             */
+            // Keep the existing system navigation insets and floating
+            // dock layout, but no longer capture the app content for blur.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -337,9 +296,6 @@ fun ComicReaderNavHost(
                                 WindowInsetsSides
                                     .Bottom
                             )
-                    )
-                    .then(
-                        sourceModifier
                     )
             ) {
                 Scaffold(
@@ -496,8 +452,6 @@ fun ComicReaderNavHost(
                 ComicReaderBottomBar(
                     navController =
                         navController,
-                    hazeState =
-                        hazeState,
                     contextualAction =
                         activeContextualDockAction,
                     modifier =
