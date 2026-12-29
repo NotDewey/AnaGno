@@ -224,6 +224,30 @@ internal fun GlassActionIconButton(
 }
 
 /**
+ * An individual action inside a shared glass dock. Animate the pressed
+ * icon independently; the dock stays in place and touch targets stay fixed.
+ */
+@Composable
+internal fun GlassDockIconButton(
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .size(48.dp)
+            .glassPushVisual(interactionSource),
+        interactionSource = interactionSource,
+        colors = IconButtonDefaults.iconButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onSurface
+        ),
+        content = content
+    )
+}
+
+/**
  * Wide text action using the same glass as the header icons. Keep the
  * Material button's measurement, semantics and interaction source intact;
  * only replace its visual background. Apply press motion to the outer box

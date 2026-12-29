@@ -48,12 +48,9 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -86,6 +83,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -103,6 +101,10 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import com.comicreader.app.domain.model.Panel
 import com.comicreader.app.domain.model.Bubble
+import com.comicreader.app.ui.components.GlassActionIconButton
+import com.comicreader.app.ui.components.GlassActionSurface
+import com.comicreader.app.ui.components.GlassActionTextButton
+import com.comicreader.app.ui.components.GlassDockIconButton
 import com.comicreader.app.ui.reader.pagecurl.OpenGlPageCurlReader
 import java.io.File
 import android.util.LruCache
@@ -137,9 +139,6 @@ fun ReaderScreen(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var controlsVisible by rememberSaveable { mutableStateOf(false) }
     var showBookmarks by rememberSaveable { mutableStateOf(false) }
-    var showReaderSettings by rememberSaveable {
-        mutableStateOf(false)
-    }
     var bubbleControlsVisible by rememberSaveable {
         mutableStateOf(false)
     }
@@ -214,7 +213,8 @@ fun ReaderScreen(
      * opening controls never changes the TextureView viewport or page layout.
      */
     ReaderSystemBars(
-        immersive = true
+        immersive = true,
+        workspaceVisible = controlsVisible
     )
 
     LaunchedEffect(state.bubbleZoomEnabled) {
@@ -264,65 +264,14 @@ fun ReaderScreen(
     if (showBookmarks) {
         BookmarkSheet(
             bookmarks = state.bookmarks,
+            currentPage = state.currentPage,
+            onToggleCurrentBookmark = viewModel::toggleBookmarkForCurrentPage,
             onBookmarkClick = { bookmark ->
                 viewModel.jumpToPage(bookmark.pageIndex)
                 showBookmarks = false
             },
             onDeleteBookmark = viewModel::removeBookmark,
             onDismiss = { showBookmarks = false }
-        )
-    }
-
-    if (
-        showReaderSettings &&
-        !state.isPanelEditorOpen
-    ) {
-        ReaderSettingsSheet(
-            currentPageIsBookmarked =
-                state.bookmarks.any { bookmark ->
-                    bookmark.pageIndex == state.currentPage
-                },
-            pageTurn3dEnabled =
-                state.pageTurn3dEnabled,
-            reviewPageCount =
-                state.reviewPages.size,
-            canEditPanels =
-                state.pages.getOrNull(state.currentPage)
-                    ?.localPath != null,
-            isFinished =
-                state.comic?.isFinished == true,
-            userRating =
-                state.comic?.userRating,
-            onToggleFinished = {
-                if (state.comic?.isFinished == true) {
-                    viewModel.markComicUnfinished()
-                } else {
-                    viewModel.markComicFinishedFromSettings()
-                }
-                showReaderSettings = false
-            },
-            onRateComic = {
-                viewModel.openRatingDialog()
-                showReaderSettings = false
-            },
-            onEditPanels = {
-                /*
-                 * Keep showReaderSettings=true. The sheet is temporarily hidden
-                 * while the full-screen editor is active and reappears
-                 * automatically after Save or Cancel.
-                 */
-                viewModel.openPanelEditor()
-            },
-            onToggleBookmark = {
-                viewModel.toggleBookmarkForCurrentPage()
-                showReaderSettings = false
-            },
-            onOpenReviewPages = {
-                viewModel.jumpToNextReviewPage()
-            },
-            onDismiss = {
-                showReaderSettings = false
-            }
         )
     }
 
@@ -445,9 +394,6 @@ fun ReaderScreen(
         },
         onToggleReadingMode =
             viewModel::toggleReadingMode,
-        onSettings = {
-            showReaderSettings = true
-        },
         onPreviewPageNeeded = { page ->
             // New thumb positions replace only the pending target, not an
             // image already being extracted/decoded.
@@ -690,11 +636,9 @@ fun ReaderScreen(
                             false
                         viewModel.exitBubbleZoomForSession()
                     },
-                    onSettings = {
-                        bubbleControlsVisible =
-                            false
-                        showReaderSettings =
-                            true
+                    onBookmarks = {
+                        bubbleControlsVisible = false
+                        showBookmarks = true
                     },
                     modifier = Modifier
                         .align(
@@ -719,7 +663,7 @@ private fun BubbleZoomControls(
     errorMessage: String?,
     onRetry: () -> Unit,
     onClose: () -> Unit,
-    onSettings: () -> Unit,
+    onBookmarks: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -804,13 +748,13 @@ private fun BubbleZoomControls(
                 Spacer(Modifier.width(8.dp))
 
                 IconButton(
-                    onClick = onSettings,
+                    onClick = onBookmarks,
                     modifier = Modifier.size(38.dp)
                 ) {
                     Icon(
-                        Icons.Default.Tune,
+                        Icons.Default.Bookmarks,
                         contentDescription =
-                            "Bubble Zoom settings",
+                            "Bookmarks",
                         tint = Color.White
                     )
                 }
@@ -1305,250 +1249,140 @@ private fun ComicRatingDialog(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderSettingsSheet(
-    currentPageIsBookmarked: Boolean,
-    pageTurn3dEnabled: Boolean,
-    reviewPageCount: Int,
-    canEditPanels: Boolean,
-    isFinished: Boolean,
-    userRating: Float?,
-    onToggleFinished: () -> Unit,
-    onRateComic: () -> Unit,
-    onEditPanels: () -> Unit,
-    onToggleBookmark: () -> Unit,
-    onOpenReviewPages: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss
-    ) {
-        Text(
-            text = "Comic options",
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.padding(
-                horizontal = 24.dp,
-                vertical = 8.dp
-            )
-        )
-
-        ListItem(
-            headlineContent = {
-                Text(
-                    if (currentPageIsBookmarked) {
-                        "Remove page bookmark"
-                    } else {
-                        "Bookmark this page"
-                    }
-                )
-            },
-            leadingContent = {
-                Icon(
-                    imageVector =
-                        if (currentPageIsBookmarked) {
-                            Icons.Default.Bookmark
-                        } else {
-                            Icons.Default.BookmarkBorder
-                        },
-                    contentDescription = null
-                )
-            },
-            modifier = Modifier.clickable(
-                onClick = onToggleBookmark
-            )
-        )
-
-        ListItem(
-            headlineContent = {
-                Text(
-                    if (isFinished) {
-                        "Mark as unfinished"
-                    } else {
-                        "Mark as finished"
-                    }
-                )
-            },
-            supportingContent = {
-                Text(
-                    if (isFinished) {
-                        "Return this comic to Continue Reading"
-                    } else {
-                        "Remove it from Home and mark its Library cover as completed"
-                    }
-                )
-            },
-            leadingContent = {
-                Icon(
-                    Icons.Default.CheckCircle,
-                    contentDescription = null,
-                    tint =
-                        if (isFinished) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                )
-            },
-            modifier = Modifier.clickable(
-                onClick = onToggleFinished
-            )
-        )
-
-        if (isFinished) {
-            ListItem(
-                headlineContent = {
-                    Text(
-                        if (userRating == null) {
-                            "Rate comic"
-                        } else {
-                            "Edit rating"
-                        }
-                    )
-                },
-                supportingContent = {
-                    Text(
-                        userRating?.let { rating ->
-                            "${rating.toInt()} of 5 stars"
-                        } ?:
-                        "Add it to your Ratings collection"
-                    )
-                },
-                leadingContent = {
-                    Icon(
-                        Icons.Default.Star,
-                        contentDescription = null,
-                        tint =
-                            MaterialTheme.colorScheme.primary
-                    )
-                },
-                modifier = Modifier.clickable(
-                    onClick = onRateComic
-                )
-            )
-        }
-
-        ListItem(
-            headlineContent = {
-                Text("Edit panels")
-            },
-            supportingContent = {
-                Text(
-                    if (pageTurn3dEnabled) {
-                        "Unavailable while 3D Page Turn is enabled"
-                    } else {
-                        "Adjust Guided View panel rectangles"
-                    }
-                )
-            },
-            leadingContent = {
-                Icon(
-                    Icons.Default.Edit,
-                    contentDescription = null
-                )
-            },
-            modifier = Modifier.clickable(
-                enabled =
-                    canEditPanels &&
-                            !pageTurn3dEnabled,
-                onClick =
-                    onEditPanels
-            )
-        )
-
-        if (reviewPageCount > 0) {
-            ListItem(
-                headlineContent = {
-                    Text("Review detected panels")
-                },
-                supportingContent = {
-                    Text(
-                        if (pageTurn3dEnabled) {
-                            "Unavailable while 3D Page Turn is enabled"
-                        } else {
-                            "$reviewPageCount page" +
-                                    if (reviewPageCount == 1) {
-                                        " needs review"
-                                    } else {
-                                        "s need review"
-                                    }
-                        }
-                    )
-                },
-                leadingContent = {
-                    BadgedBox(
-                        badge = {
-                            Badge {
-                                Text(reviewPageCount.toString())
-                            }
-                        }
-                    ) {
-                        Icon(
-                            Icons.Default.Warning,
-                            contentDescription = null
-                        )
-                    }
-                },
-                modifier = Modifier.clickable(
-                    enabled =
-                        !pageTurn3dEnabled,
-                    onClick =
-                        onOpenReviewPages
-                )
-            )
-        }
-
-        Spacer(
-            Modifier
-                .height(20.dp)
-                .navigationBarsPadding()
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
 private fun BookmarkSheet(
     bookmarks: List<com.comicreader.app.domain.model.Bookmark>,
+    currentPage: Int,
+    onToggleCurrentBookmark: () -> Unit,
     onBookmarkClick: (com.comicreader.app.domain.model.Bookmark) -> Unit,
     onDeleteBookmark: (com.comicreader.app.domain.model.Bookmark) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Text(
-            text = "Bookmarks",
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-        )
+    val dark = isSystemInDarkTheme()
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(17.dp)
+    val currentPageIsBookmarked = bookmarks.any { it.pageIndex == currentPage }
 
-        if (bookmarks.isEmpty()) {
-            Text(
-                text = "No bookmarked pages yet",
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 24.dp)
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(bottom = 24.dp)
-            ) {
-                items(bookmarks, key = { it.id }) { bookmark ->
-                    ListItem(
-                        headlineContent = {
-                            Text(bookmark.label ?: "Page ${bookmark.pageIndex + 1}")
-                        },
-                        supportingContent = bookmark.label?.let {
-                            { Text("Page ${bookmark.pageIndex + 1}") }
-                        },
-                        leadingContent = {
-                            Icon(Icons.Default.Bookmark, contentDescription = null)
-                        },
-                        trailingContent = {
-                            IconButton(onClick = { onDeleteBookmark(bookmark) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Delete bookmark")
-                            }
-                        },
-                        modifier = Modifier.clickable { onBookmarkClick(bookmark) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = if (dark) Color(0xFF26272A) else Color(0xFFF0F1F3),
+        contentColor = colors.onSurface,
+        tonalElevation = 0.dp,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                Column {
+                    Text(
+                        text = "Bookmarks",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
                     )
-                    HorizontalDivider()
+                    Spacer(Modifier.height(10.dp))
+                    GlassActionTextButton(
+                        onClick = onToggleCurrentBookmark,
+                        modifier = Modifier.fillMaxWidth(),
+                        accented = !currentPageIsBookmarked
+                    ) {
+                        Icon(
+                            imageVector = if (currentPageIsBookmarked) {
+                                Icons.Default.Bookmark
+                            } else {
+                                Icons.Default.BookmarkBorder
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (currentPageIsBookmarked) {
+                                "Remove page ${currentPage + 1} bookmark"
+                            } else {
+                                "Bookmark page ${currentPage + 1}"
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (bookmarks.isEmpty()) {
+                item {
+                    Text(
+                        text = "No bookmarked pages yet",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp)
+                    )
+                }
+            } else {
+                items(bookmarks, key = { it.id }) { bookmark ->
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        GlassActionSurface(
+                            modifier = Modifier.matchParentSize(),
+                            shape = shape,
+                            elevation = 2.dp,
+                            dockBody = true
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // Separate the page and delete hit targets so
+                            // removing a bookmark cannot open its page.
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(shape)
+                                    .clickable { onBookmarkClick(bookmark) }
+                                    .heightIn(min = 52.dp)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.Bookmark,
+                                    contentDescription = null,
+                                    tint = if (bookmark.pageIndex == currentPage) {
+                                        colors.primary
+                                    } else {
+                                        colors.onSurface
+                                    }
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = bookmark.label ?: "Page ${bookmark.pageIndex + 1}",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (bookmark.label != null) {
+                                        Text(
+                                            text = "Page ${bookmark.pageIndex + 1}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                            GlassDockIconButton(
+                                onClick = { onDeleteBookmark(bookmark) }
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Delete bookmark for page ${bookmark.pageIndex + 1}",
+                                    tint = colors.error
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1556,7 +1390,7 @@ private fun BookmarkSheet(
 }
 
 @Composable
-private fun ReaderSystemBars(immersive: Boolean) {
+private fun ReaderSystemBars(immersive: Boolean, workspaceVisible: Boolean) {
     val view =
         LocalView.current
     val darkTheme =
@@ -1597,11 +1431,6 @@ private fun ReaderSystemBars(immersive: Boolean) {
             window.navigationBarColor =
                 android.graphics.Color.TRANSPARENT
         }
-
-        controller?.isAppearanceLightStatusBars =
-            !immersive
-        controller?.isAppearanceLightNavigationBars =
-            !immersive
 
         if (immersive) {
             controller?.hide(
@@ -1644,6 +1473,19 @@ private fun ReaderSystemBars(immersive: Boolean) {
                 !darkTheme
         }
     }
+
+    // Only update transient icon contrast when opening workspace controls.
+    // Do not restart the hide/show effect or resize the reader viewport.
+    LaunchedEffect(view, immersive, darkTheme, workspaceVisible) {
+        val window = view.context.findActivity()?.window
+        if (window != null) {
+            val useDarkIcons = !darkTheme && (!immersive || workspaceVisible)
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = useDarkIcons
+                isAppearanceLightNavigationBars = useDarkIcons
+            }
+        }
+    }
 }
 
 @Composable
@@ -1652,25 +1494,16 @@ internal fun CompactReaderTopBar(
     onBack: () -> Unit,
     onBookmarks: () -> Unit,
     onToggleReadingMode: () -> Unit,
-    onSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            /*
-             * Android status bars remain hidden. Do not reserve their height;
-             * use the existing upper black comic margin instead.
-             */
-            .padding(
-                horizontal = 8.dp,
-                vertical = 1.dp
-            ),
+            // Keep the existing workspace top inset and transition.
+            .padding(horizontal = 8.dp, vertical = 1.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        CompactReaderIconButton(
-            onClick = onBack
-        ) {
+        GlassActionIconButton(onClick = onBack) {
             Icon(
                 Icons.Default.ArrowBack,
                 contentDescription = "Back"
@@ -1679,7 +1512,7 @@ internal fun CompactReaderTopBar(
 
         Text(
             text = title,
-            color = Color(0xFF15171C),
+            color = readerWorkspaceColors().title,
             style = MaterialTheme.typography.titleMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1688,55 +1521,35 @@ internal fun CompactReaderTopBar(
                 .padding(start = 8.dp, end = 6.dp)
         )
 
-        CompactReaderIconButton(
-            onClick = onBookmarks
-        ) {
-            Icon(
-                Icons.Default.Bookmarks,
-                contentDescription = "Bookmarks"
+        Box(contentAlignment = Alignment.Center) {
+            GlassActionSurface(
+                modifier = Modifier
+                    .matchParentSize()
+                    .padding(vertical = 4.dp),
+                shape = RoundedCornerShape(17.dp),
+                dockBody = true
             )
-        }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlassDockIconButton(onClick = onBookmarks) {
+                    Icon(
+                        Icons.Default.Bookmarks,
+                        contentDescription = "Bookmarks"
+                    )
+                }
 
-        CompactReaderIconButton(
-            onClick = onToggleReadingMode
-        ) {
-            Icon(
-                Icons.Default.SwapHoriz,
-                contentDescription =
-                    "Change horizontal or vertical reading"
-            )
-        }
-
-        CompactReaderIconButton(
-            onClick = onSettings
-        ) {
-            Icon(
-                Icons.Default.Tune,
-                contentDescription = "Reader settings"
-            )
-        }
-    }
-}
-@Composable
-private fun CompactReaderIconButton(
-    onClick: () -> Unit,
-    content: @Composable () -> Unit
-) {
-    Surface(
-        onClick = onClick,
-        color = Color.Transparent,
-        contentColor = Color(0xFF1F232B),
-        shape = CircleShape
-    ) {
-        Box(
-            modifier = Modifier.size(34.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            content()
+                GlassDockIconButton(onClick = onToggleReadingMode) {
+                    Icon(
+                        Icons.Default.SwapHoriz,
+                        contentDescription =
+                            "Change horizontal or vertical reading"
+                    )
+                }
+            }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderBottomControls(
     pages: List<ReaderPage>,
@@ -1768,12 +1581,26 @@ internal fun ReaderBottomControls(
                     .coerceAtLeast(0)
             )
 
+    val workspaceColors = readerWorkspaceColors()
+    val dark = isSystemInDarkTheme()
+    val dockTint = MaterialTheme.colorScheme.onSurface
+    val inactiveTrackColor = if (dark) Color(0xFF56585F) else Color(0xFFB7BBC3)
+    val activeTrackBrush = remember(dark) {
+        Brush.horizontalGradient(
+            if (dark) {
+                listOf(Color(0xFF739BE0), Color(0xFF9AB9F0))
+            } else {
+                listOf(Color(0xFF4675C3), Color(0xFF315DAB))
+            }
+        )
+    }
+
     val controlsHeight by animateDpAsState(
         targetValue =
             if (sliderIsBeingDragged) {
-                112.dp
+                130.dp
             } else {
-                66.dp
+                80.dp
             },
         animationSpec = spring(),
         label = "reader-controls-height"
@@ -1811,163 +1638,199 @@ internal fun ReaderBottomControls(
                 val remainingLabel =
                     when (remainingPages) {
                         1 ->
-                            "1 page left in volume"
+                            "1 page left"
 
                         else ->
-                            "$remainingPages pages left in volume"
+                            "$remainingPages pages left"
                     }
 
                 Text(
                     text = remainingLabel,
-                    color = Color(0xFF4A4F59),
+                    color = workspaceColors.secondaryText,
                     style =
                         MaterialTheme.typography
                             .bodySmall,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .padding(bottom = 2.dp)
+                        .padding(bottom = 10.dp)
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth(),
-                verticalAlignment =
-                    Alignment.Bottom
-            ) {
-                /*
-                 * The bubble and Slider share this exact measured width.
-                 * The page-count label sits outside this Box, so it no longer
-                 * pushes the thumb and bubble onto different tracks.
-                 */
-                BoxWithConstraints(
+            Box(modifier = Modifier.fillMaxWidth()) {
+                GlassActionSurface(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(
-                            if (sliderIsBeingDragged) {
-                                84.dp
-                            } else {
-                                30.dp
-                            }
-                        )
-                ) {
-                    val previewSize =
-                        60.dp
-
-                    val thumbDiameter =
-                        20.dp
-
-                    val thumbTravel =
-                        (
-                                maxWidth -
-                                        thumbDiameter
-                                ).coerceAtLeast(0.dp)
-
-                    val progress =
-                        if (sliderMax <= 0f) {
-                            0f
-                        } else {
-                            (
-                                    sliderPage /
-                                            sliderMax
-                                    ).coerceIn(0f, 1f)
-                        }
-
-                    val thumbCenterX =
-                        thumbDiameter / 2f +
-                                thumbTravel * progress
-
-                    val previewX =
-                        thumbCenterX -
-                                previewSize / 2f
-
-                    Slider(
-                        value =
-                            sliderPage.coerceIn(
-                                0f,
-                                sliderMax
-                            ),
-                        onValueChange = { value ->
-                            val nextPage = value.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-                            val previousPage = sliderPage.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-                            val firstMovement = !sliderIsBeingDragged
-                            sliderIsBeingDragged = true
-                            sliderPage = value
-                            if (firstMovement || nextPage != previousPage) {
-                                onPreviewPageNeeded(nextPage)
-                            }
-                        },
-                        onValueChangeFinished = {
-                            val selectedPage =
-                                sliderPage
-                                    .roundToInt()
-                                    .coerceIn(
-                                        0,
-                                        (pageCount - 1)
-                                            .coerceAtLeast(0)
-                                    )
-
-                            sliderIsBeingDragged =
-                                false
-
-                            onJumpToPage(
-                                selectedPage
-                            )
-                        },
-                        valueRange =
-                            0f..sliderMax,
-                        enabled =
-                            pageCount > 1,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(30.dp)
-                            .align(
-                                Alignment.BottomCenter
-                            )
-                            .graphicsLayer {
-                                scaleY = 0.72f
-                            }
-                    )
-
-                    if (sliderIsBeingDragged) {
-                        PageScrubberPreview(
-                            pageNumber =
-                                previewPageIndex + 1,
-                            modifier = Modifier
-                                .offset(
-                                    x = previewX,
-                                    y = (-18).dp
-                                )
-                                .size(previewSize)
-                                .align(
-                                    Alignment.TopStart
-                                )
-                        )
-                    }
-                }
-
-                Spacer(
-                    Modifier.width(12.dp)
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    dockBody = true
                 )
 
-                // Reserve the largest counter width even at single-digit
-                // pages so the thumb track never changes length mid-drag.
-                val counterStyle = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
-                Box(
-                    modifier = Modifier.padding(bottom = 5.dp),
-                    contentAlignment = Alignment.CenterEnd
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.Bottom
                 ) {
-                    Text(
-                        text = "$pageCount / $pageCount",
-                        color = Color.Transparent,
-                        style = counterStyle,
-                        modifier = Modifier.clearAndSetSemantics { }
+                    /*
+                     * The bubble and Slider share this exact measured width.
+                     * The counter remains outside the slider's measured track
+                     * so neither it nor the dock can shift the preview alignment.
+                     */
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(
+                                if (sliderIsBeingDragged) {
+                                    102.dp
+                                } else {
+                                    48.dp
+                                }
+                            )
+                    ) {
+                        val previewSize =
+                            60.dp
+
+                        val thumbDiameter =
+                            20.dp
+
+                        val thumbTravel =
+                            (
+                                    maxWidth -
+                                            thumbDiameter
+                                    ).coerceAtLeast(0.dp)
+
+                        val progress =
+                            if (sliderMax <= 0f) {
+                                0f
+                            } else {
+                                (
+                                        sliderPage /
+                                                sliderMax
+                                        ).coerceIn(0f, 1f)
+                            }
+
+                        val thumbCenterX =
+                            thumbDiameter / 2f +
+                                    thumbTravel * progress
+
+                        val previewX =
+                            thumbCenterX -
+                                    previewSize / 2f
+
+                        Slider(
+                            value =
+                                sliderPage.coerceIn(
+                                    0f,
+                                    sliderMax
+                                ),
+                            onValueChange = { value ->
+                                val nextPage = value.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                                val previousPage = sliderPage.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                                val firstMovement = !sliderIsBeingDragged
+                                sliderIsBeingDragged = true
+                                sliderPage = value
+                                if (firstMovement || nextPage != previousPage) {
+                                    onPreviewPageNeeded(nextPage)
+                                }
+                            },
+                            onValueChangeFinished = {
+                                val selectedPage =
+                                    sliderPage
+                                        .roundToInt()
+                                        .coerceIn(
+                                            0,
+                                            (pageCount - 1)
+                                                .coerceAtLeast(0)
+                                        )
+
+                                sliderIsBeingDragged =
+                                    false
+
+                                onJumpToPage(
+                                    selectedPage
+                                )
+                            },
+                            valueRange =
+                                0f..sliderMax,
+                            enabled =
+                                pageCount > 1,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .align(Alignment.BottomCenter),
+                            // Keep Material's native drag, tap, accessibility
+                            // and finish callbacks; only replace the visuals.
+                            thumb = {
+                                GlassActionSurface(
+                                    modifier = Modifier.size(thumbDiameter),
+                                    accented = pageCount > 1,
+                                    shape = CircleShape,
+                                    elevation = 2.dp
+                                )
+                            },
+                            track = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(inactiveTrackColor),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (pageCount > 1 && progress > 0f) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(progress)
+                                                .fillMaxHeight()
+                                                .clip(CircleShape)
+                                                .background(activeTrackBrush)
+                                        )
+                                    }
+                                }
+                            }
+                        )
+
+                        if (sliderIsBeingDragged) {
+                            PageScrubberPreview(
+                                pageNumber =
+                                    previewPageIndex + 1,
+                                modifier = Modifier
+                                    .offset(
+                                        x = previewX,
+                                        y = (-18).dp
+                                    )
+                                    .size(previewSize)
+                                    .align(
+                                        Alignment.TopStart
+                                    )
+                            )
+                        }
+                    }
+
+                    Spacer(
+                        Modifier.width(12.dp)
                     )
-                    Text(
-                        text = "${previewPageIndex + 1} / $pageCount",
-                        color = Color(0xFF30343B),
-                        style = counterStyle
-                    )
+
+                    // Reserve the largest counter width even at single-digit
+                    // pages so the thumb track never changes length mid-drag.
+                    val counterStyle = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
+                    Box(
+                        modifier = Modifier.height(48.dp),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        Text(
+                            text = "$pageCount / $pageCount",
+                            color = Color.Transparent,
+                            style = counterStyle,
+                            modifier = Modifier.clearAndSetSemantics { }
+                        )
+                        Text(
+                            text = "${previewPageIndex + 1} / $pageCount",
+                            color = dockTint,
+                            style = counterStyle
+                        )
+                    }
                 }
             }
         }
@@ -1980,29 +1843,15 @@ private fun PageScrubberPreview(
     modifier: Modifier = Modifier
 ) {
     Box(
-        modifier = modifier
-            .shadow(
-                elevation = 4.dp,
-                shape = CircleShape,
-                clip = false
-            )
-            .clip(CircleShape)
-            .background(
-                MaterialTheme.colorScheme
-                    .surfaceVariant
-                    .copy(alpha = 0.94f)
-            )
-            .border(
-                width = 1.dp,
-                color =
-                    MaterialTheme.colorScheme
-                        .primary
-                        .copy(alpha = 0.48f),
-                shape = CircleShape
-            ),
-        contentAlignment =
-            Alignment.Center
+        modifier = modifier,
+        contentAlignment = Alignment.Center
     ) {
+        GlassActionSurface(
+            modifier = Modifier.matchParentSize(),
+            shape = CircleShape,
+            elevation = 4.dp,
+            dockBody = true
+        )
         Text(
             text = pageNumber.toString(),
             color =
@@ -2026,6 +1875,7 @@ private fun ScrubberLivePagePreview(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val workspaceColors = readerWorkspaceColors()
     val requestedPath =
         page?.localPath
 
@@ -2056,7 +1906,7 @@ private fun ScrubberLivePagePreview(
     }
 
     Box(
-        modifier = modifier.background(Color.White),
+        modifier = modifier.background(workspaceColors.previewBackground),
         contentAlignment = Alignment.Center
     ) {
         // Keep both layers at one keyed composition site. When a decoded
@@ -2094,7 +1944,7 @@ private fun ScrubberLivePagePreview(
                             onRequestedImageFailed()
                         }
                     },
-                    errorTextColor = Color(0xFF30343B),
+                    errorTextColor = workspaceColors.content,
                     modifier = Modifier.fillMaxSize().graphicsLayer {
                         alpha = if (!isRequested || requestedImageReady || requestedImageFailed ||
                             !hasRetainedImage || retainedIsRequested) 1f else 0f
@@ -2126,7 +1976,7 @@ private fun ScrubberLivePagePreview(
                 } else {
                     Surface(
                         color =
-                            Color.White.copy(
+                            workspaceColors.errorSurface.copy(
                                 alpha = 0.92f
                             ),
                         shape =
@@ -2145,7 +1995,7 @@ private fun ScrubberLivePagePreview(
                             Text(
                                 text =
                                     page.errorMessage,
-                                color = Color(0xFF30343B),
+                                color = workspaceColors.content,
                                 style =
                                     MaterialTheme.typography
                                         .bodyMedium,

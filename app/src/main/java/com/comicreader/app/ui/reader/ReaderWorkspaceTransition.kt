@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -25,8 +26,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,13 +57,13 @@ import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 
 /**
- * Visual transition between immersive reading and the light, freely scrollable
+ * Visual transition between immersive reading and the freely scrollable
  * page-navigation workspace.
  *
  * ReaderScreen owns reader state and behavior. This file owns:
  *
  * - the shared transition timeline
- * - black-to-light workspace background
+ * - black-to-theme workspace background
  * - the framed page carousel
  * - free horizontal scrolling
  * - focused-page elevation
@@ -79,7 +82,6 @@ internal fun ReaderWorkspaceTransition(
     onBack: () -> Unit,
     onBookmarks: () -> Unit,
     onToggleReadingMode: () -> Unit,
-    onSettings: () -> Unit,
     onPreviewPageNeeded: (Int) -> Unit,
     onScrubberCommit: (Int) -> Unit,
     onJumpToPage: (Int) -> Unit,
@@ -91,6 +93,7 @@ internal fun ReaderWorkspaceTransition(
     liveReader: @Composable BoxScope.() -> Unit,
     overlayContent: @Composable BoxScope.() -> Unit = {}
 ) {
+    val workspaceColors = readerWorkspaceColors()
     val controlsProgress by
     animateFloatAsState(
         targetValue =
@@ -119,7 +122,7 @@ internal fun ReaderWorkspaceTransition(
             .background(
                 lerp(
                     Color.Black,
-                    WORKSPACE_BACKGROUND,
+                    workspaceColors.background,
                     controlsProgress
                 )
             )
@@ -276,7 +279,7 @@ internal fun ReaderWorkspaceTransition(
                 color =
                     Color.Transparent,
                 contentColor =
-                    Color(0xFF15171C),
+                    workspaceColors.title,
                 tonalElevation =
                     0.dp,
                 shadowElevation =
@@ -315,8 +318,6 @@ internal fun ReaderWorkspaceTransition(
                         onBookmarks,
                     onToggleReadingMode =
                         onToggleReadingMode,
-                    onSettings =
-                        onSettings,
                     modifier = Modifier
                         .fillMaxWidth()
                 )
@@ -326,7 +327,7 @@ internal fun ReaderWorkspaceTransition(
                 color =
                     Color.Transparent,
                 contentColor =
-                    Color(0xFF30343B),
+                    workspaceColors.content,
                 tonalElevation =
                     0.dp,
                 shadowElevation =
@@ -335,14 +336,8 @@ internal fun ReaderWorkspaceTransition(
                     .align(
                         Alignment.BottomCenter
                     )
-                    /*
-                     * Lift the complete scrubber block by roughly 15% of its
-                     * normal 66 dp resting height, giving the slider and page
-                     * count more breathing room above the bottom edge.
-                     */
-                    .padding(
-                        bottom = 10.dp
-                    )
+                    // Lift the glass scrubber slightly above the bottom edge.
+                    .padding(bottom = 20.dp)
                     .graphicsLayer {
                         alpha =
                             bottomChromeProgress
@@ -942,6 +937,7 @@ private fun ReaderWorkspacePageCard(
     onTap: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val workspaceColors = readerWorkspaceColors()
     val pagePath =
         page.localPath
 
@@ -998,13 +994,13 @@ private fun ReaderWorkspacePageCard(
                     NEIGHBOR_PAGE_SHADOW
                 }
                 ) *
-                transitionProgress
+                transitionProgress * workspaceColors.shadowScale
 
     Surface(
         color =
-            PAGE_FRAME_COLOR,
+            workspaceColors.frame,
         contentColor =
-            Color.Unspecified,
+            workspaceColors.content,
         shape =
             RectangleShape,
         border =
@@ -1012,7 +1008,7 @@ private fun ReaderWorkspacePageCard(
                 width =
                     1.dp,
                 color =
-                    PAGE_BORDER_COLOR
+                    workspaceColors.frameBorder
             ),
         tonalElevation =
             0.dp,
@@ -1038,7 +1034,7 @@ private fun ReaderWorkspacePageCard(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
-                    PAGE_FRAME_COLOR
+                    workspaceColors.frame
                 )
                 .padding(
                     PAGE_FRAME_PADDING
@@ -1072,7 +1068,7 @@ private fun ReaderWorkspacePageCard(
                         onImageReadyChanged =
                             onImageReadyChanged,
                         errorTextColor =
-                            Color(0xFF30343B),
+                            workspaceColors.content,
                         modifier = Modifier
                             .fillMaxSize()
                     )
@@ -1082,14 +1078,56 @@ private fun ReaderWorkspacePageCard(
     }
 }
 
-private val WORKSPACE_BACKGROUND =
-    Color(0xFFF3F4F7)
+/**
+ * One palette for workspace chrome, carousel frames and the full-page
+ * scrubber overlay. Keep artwork colors and immersive black untouched.
+ */
+@Immutable
+internal data class ReaderWorkspaceColors(
+    val background: Color,
+    val frame: Color,
+    val frameBorder: Color,
+    val title: Color,
+    val secondaryText: Color,
+    val content: Color,
+    val previewBackground: Color,
+    val errorSurface: Color,
+    val shadowScale: Float
+)
 
-private val PAGE_FRAME_COLOR =
-    Color(0xFFECEEF2)
-
-private val PAGE_BORDER_COLOR =
-    Color(0xFFD4D7DD)
+@Composable
+internal fun readerWorkspaceColors(): ReaderWorkspaceColors {
+    val dark = isSystemInDarkTheme()
+    val scheme = MaterialTheme.colorScheme
+    return remember(dark, scheme) {
+        if (dark) {
+            ReaderWorkspaceColors(
+                // The same background as the Library's Material scaffold.
+                background = scheme.background,
+                frame = Color(0xFF292A2D),
+                frameBorder = Color(0xFF414247),
+                title = scheme.onBackground,
+                secondaryText = scheme.onSurfaceVariant,
+                content = scheme.onSurface,
+                previewBackground = scheme.background,
+                errorSurface = Color(0xFF26272A),
+                shadowScale = 0.8f
+            )
+        } else {
+            ReaderWorkspaceColors(
+                background = Color(0xFFF3F4F7),
+                frame = Color(0xFFECEEF2),
+                frameBorder = Color(0xFFD4D7DD),
+                title = Color(0xFF15171C),
+                secondaryText = Color(0xFF4A4F59),
+                content = Color(0xFF30343B),
+                previewBackground = Color.White,
+                errorSurface = Color.White,
+                shadowScale = 1f
+            )
+        }
+    }
+}
 
 private val PAGE_FRAME_PADDING =
     5.dp
