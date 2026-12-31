@@ -29,6 +29,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -159,7 +161,7 @@ fun ReaderScreen(
      * 1. Keep the full-page preview visible.
      * 2. Update the reader's selected page.
      * 3. Reposition the workspace carousel invisibly behind the preview.
-     * 4. Remove the preview only after the selected card is centered and ready.
+     * 4. Remove the preview when the card is centered and ready, or failed.
      */
     var pendingScrubberCommitPage by
     rememberSaveable {
@@ -179,6 +181,18 @@ fun ReaderScreen(
         retainedScrubberPreviewPage = null
         pendingScrubberCommitPage = null
         viewModel.stopPreviewRequests()
+    }
+
+    // A stalled decoder, slow storage provider or interrupted carousel must
+    // never keep the workspace locked indefinitely. The selected page stays
+    // selected; the carousel can show its own loading/error state.
+    LaunchedEffect(pendingScrubberCommitPage) {
+        val target = pendingScrubberCommitPage ?: return@LaunchedEffect
+        delay(12_000L)
+        if (pendingScrubberCommitPage == target) {
+            Log.w("AnaGnoPageDiag", "event=scrubber_handoff_timeout page=${target + 1}")
+            clearScrubberPreview()
+        }
     }
 
     val activeScrubberError = scrubberPreviewPage?.let { state.pages.getOrNull(it)?.errorMessage }
@@ -1929,6 +1943,7 @@ private fun ScrubberLivePagePreview(
                         else "Retained preview page ${retainedPageNumber ?: layer.ref.index + 1}",
                     contentScale = ContentScale.Fit,
                     onPageNeeded = { if (isRequested) onRetry() },
+                    allowCacheRepair = isRequested,
                     onImageReadyChanged = { ready ->
                         if (isRequested) {
                             requestedImageReady = ready
@@ -1944,7 +1959,7 @@ private fun ScrubberLivePagePreview(
                             onRequestedImageFailed()
                         }
                     },
-                    errorTextColor = workspaceColors.content,
+                    errorInWorkspace = true,
                     modifier = Modifier.fillMaxSize().graphicsLayer {
                         alpha = if (!isRequested || requestedImageReady || requestedImageFailed ||
                             !hasRetainedImage || retainedIsRequested) 1f else 0f
@@ -1974,46 +1989,12 @@ private fun ScrubberLivePagePreview(
                         )
                     }
                 } else {
-                    Surface(
-                        color =
-                            workspaceColors.errorSurface.copy(
-                                alpha = 0.92f
-                            ),
-                        shape =
-                            MaterialTheme.shapes.medium,
-                        tonalElevation =
-                            0.dp,
-                        shadowElevation =
-                            4.dp
-                    ) {
-                        Column(
-                            horizontalAlignment =
-                                Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .padding(24.dp)
-                        ) {
-                            Text(
-                                text =
-                                    page.errorMessage,
-                                color = workspaceColors.content,
-                                style =
-                                    MaterialTheme.typography
-                                        .bodyMedium,
-                                textAlign =
-                                    TextAlign.Center
-                            )
-
-                            Spacer(
-                                Modifier.height(12.dp)
-                            )
-
-                            Button(
-                                onClick = onRetry
-                            ) {
-                                Text("Retry")
-                            }
-                        }
-                    }
+                    PageError(
+                        message = page.errorMessage,
+                        onRetry = onRetry,
+                        isRetrying = page.isRetrying,
+                        inWorkspace = true
+                    )
                 }
             }
 
@@ -2782,7 +2763,11 @@ private fun ZoomablePage(
                         openingTarget.handoff.complete("page_error")
                     }
                 }
-                PageError(page.errorMessage, onPageNeeded)
+                PageError(
+                    message = page.errorMessage,
+                    onRetry = onPageNeeded,
+                    isRetrying = page.isRetrying
+                )
             } else {
                 CircularProgressIndicator()
             }
@@ -2854,10 +2839,9 @@ private fun ZoomablePage(
                                 event.calculatePan()
                             } else Offset.Zero
 
-                            // Multi-touch never turns a page. Only PINCH is
-                            // allowed to change scale with two fingers. Keep
-                            // the original immediate pan response in PINCH;
-                            // DOUBLE_TAP needs slop to distinguish tap reset.
+                            // In DOUBLE_TAP mode a pinch can increase an already
+                            // zoomed page, but cannot enter zoom or reset it.
+                            // Keep slop for single-finger pan so taps still reset.
                             if (pressedPointers >= 2 ||
                                 (zoomGesture == ZoomGesture.PINCH && scale > 1f)
                             ) {
@@ -2870,27 +2854,46 @@ private fun ZoomablePage(
                             }
 
                             if (transforming) {
-                                // A direct touch gesture takes control from
-                                // the animation at its current position.
+                                val doubleTapMode = zoomGesture == ZoomGesture.DOUBLE_TAP
+                                val resetting = doubleTapMode && zoomAnimationJob?.isActive == true &&
+                                    zoomAnimationTarget <= 1.01f
+                                val pinchActive = pressedPointers >= 2 &&
+                                    (!doubleTapMode || (scale > 1.01f && !resetting))
+                                // Consume multi-touch at fit size, but leave any
+                                // double-tap reset animation alone.
+                                if (doubleTapMode && (resetting ||
+                                        (!pinchActive && pressedPointers >= 2))) {
+                                    event.changes.forEach { it.consume() }
+                                    pointersRemainDown = event.changes.any { it.pressed }
+                                    continue
+                                }
                                 if (zoomAnimationJob?.isActive == true) {
                                     zoomAnimationJob?.cancel()
                                     zoomAnimationJob = null
                                 }
-                                val pinchActive = zoomGesture == ZoomGesture.PINCH &&
-                                    pressedPointers >= 2
-                                val zoomChange = if (pinchActive) event.calculateZoom() else 1f
+                                val rawZoom = if (pinchActive) event.calculateZoom() else 1f
+                                val zoomChange = if (doubleTapMode) rawZoom.coerceAtLeast(1f) else rawZoom
                                 val newScale = (scale * zoomChange).coerceIn(1f, 5f)
                                 if (newScale <= 1.01f) {
                                     scale = 1f
                                     offset = Offset.Zero
                                 } else {
                                     val allowedPan = if (pinchActive || pressedPointers == 1) pan else Offset.Zero
+                                    // Keep the point under the two fingers stable
+                                    // as hybrid zoom increases on the current page.
+                                    val anchorShift = if (doubleTapMode && pinchActive && newScale > scale) {
+                                        val centroid = event.calculateCentroid(useCurrent = false)
+                                        if (centroid.x.isFinite() && centroid.y.isFinite()) {
+                                            val center = Offset(size.width / 2f, size.height / 2f)
+                                            (centroid - center - offset) * (1f - newScale / scale)
+                                        } else Offset.Zero
+                                    } else Offset.Zero
                                     val maxX = size.width * (newScale - 1f) / 2f
                                     val maxY = size.height * (newScale - 1f) / 2f
                                     scale = newScale
                                     offset = Offset(
-                                        x = (offset.x + allowedPan.x).coerceIn(-maxX, maxX),
-                                        y = (offset.y + allowedPan.y).coerceIn(-maxY, maxY)
+                                        x = (offset.x + allowedPan.x + anchorShift.x).coerceIn(-maxX, maxX),
+                                        y = (offset.y + allowedPan.y + anchorShift.y).coerceIn(-maxY, maxY)
                                     )
                                 }
                                 event.changes.forEach { it.consume() }
@@ -2974,8 +2977,6 @@ private fun ZoomablePage(
                     pageImageReady = it
                 },
                 onImageDrawn = onOpeningPageDrawn,
-                errorTextColor =
-                    Color.White,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
@@ -3013,7 +3014,8 @@ private fun ZoomablePage(
                     viewportHeight = viewportHeightPx,
                     zoomScale = { scale },
                     panOffset = { offset },
-                    modifier = Modifier.matchParentSize()
+                    modifier = Modifier.matchParentSize(),
+                    onSourceMissing = onPageNeeded
                 )
             }
 
@@ -3355,10 +3357,11 @@ internal fun ReliableLocalPageImage(
     contentScale: ContentScale,
     onPageNeeded: () -> Unit,
     modifier: Modifier = Modifier,
-    errorTextColor: Color = Color.White,
+    errorInWorkspace: Boolean = false,
     onImageReadyChanged: (Boolean) -> Unit = {},
     onImageDrawn: (() -> Unit)? = null,
-    onImageFailed: (() -> Unit)? = null
+    onImageFailed: (() -> Unit)? = null,
+    allowCacheRepair: Boolean = true
 ) {
     val context =
         LocalContext.current
@@ -3457,7 +3460,39 @@ internal fun ReliableLocalPageImage(
                     CircularProgressIndicator()
                 }
             },
-            error = {
+            error = { imageError ->
+                // Only inspect bytes after a decode failure.
+                LaunchedEffect(pageIndex, loadedPath, retryGeneration, fileLength, fileModified) {
+                    val details = withContext(Dispatchers.IO) {
+                        val exists = pageFile.isFile
+                        val bytes = if (exists) pageFile.length() else 0L
+                        val signature = if (exists) {
+                            runCatching {
+                                pageFile.inputStream().use { input ->
+                                    val header = ByteArray(16)
+                                    val count = input.read(header)
+                                    if (count <= 0) "empty" else {
+                                        header.take(count).joinToString("") { byte ->
+                                            (byte.toInt() and 0xff).toString(16).padStart(2, '0')
+                                        }
+                                    }
+                                }
+                            }.getOrElse { "unreadable:${it.javaClass.simpleName}" }
+                        } else {
+                            "missing"
+                        }
+                        "exists=$exists current_bytes=$bytes header=$signature"
+                    }
+                    Log.w(
+                        "AnaGnoPageDiag",
+                        "event=decode_error page=${pageIndex + 1} " +
+                            "cache=${pageFile.parentFile?.name?.take(8).orEmpty()} " +
+                            "file=${pageFile.name} attempt=$retryGeneration " +
+                            "request_bytes=$fileLength $details " +
+                            "cause=${imageError.result.throwable.javaClass.simpleName}: " +
+                            "${imageError.result.throwable.message}"
+                    )
+                }
                 SideEffect {
                     currentOnImageReadyChanged(
                         false
@@ -3509,20 +3544,23 @@ internal fun ReliableLocalPageImage(
                             loadedPath,
                             retryGeneration
                         ) {
-                            runCatching {
-                                pageFile.delete()
-                            }
+                            if (allowCacheRepair) {
+                                // Another painter may already have replaced this
+                                // entry. Never delete a newer or missing file.
+                                withContext(Dispatchers.IO) {
+                                    if (fileLength > 0L && pageFile.isFile &&
+                                        pageFile.length() == fileLength &&
+                                        pageFile.lastModified() == fileModified
+                                    ) {
+                                        pageFile.delete()
+                                    }
+                                }
 
-                            currentOnPageNeeded()
+                                currentOnPageNeeded()
 
-                            repeat(24) {
-                                delay(125L)
-
-                                if (
-                                    pageFile.isFile &&
-                                    pageFile.length() > 0L
-                                ) {
-                                    return@repeat
+                                for (attempt in 0 until 24) {
+                                    delay(125L)
+                                    if (pageFile.isFile && pageFile.length() > 0L) break
                                 }
                             }
 
@@ -3571,44 +3609,14 @@ internal fun ReliableLocalPageImage(
 
                     else -> {
                         SideEffect { currentOnImageFailed?.invoke() }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(24.dp),
-                            contentAlignment =
-                                Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment =
-                                    Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text =
-                                        "Couldn't display this page",
-                                    color =
-                                        errorTextColor,
-                                    textAlign =
-                                        TextAlign.Center
-                                )
-
-                                Spacer(
-                                    Modifier.height(12.dp)
-                                )
-
-                                Button(
-                                    onClick = {
-                                        /*
-                                         * Restart at the repair stage so a
-                                         * manual retry also recreates the file
-                                         * and receives a new Coil request key.
-                                         */
-                                        retryGeneration = 2
-                                    }
-                                ) {
-                                    Text("Retry")
-                                }
+                        PageError(
+                            message = "Couldn't display this page",
+                            inWorkspace = errorInWorkspace,
+                            onRetry = {
+                                // Restart at the existing cache-repair stage.
+                                retryGeneration = 2
                             }
-                        }
+                        )
                     }
                 }
             },
@@ -3646,13 +3654,98 @@ internal fun ReliableLocalPageImage(
     }
 }
 
+/**
+ * The same compact glass language in immersive reading, workspace cards and
+ * scrubber previews. The card is dark against immersive black even when the
+ * library uses the light theme, and never intercepts navigation outside Retry.
+ */
 @Composable
-internal fun PageError(message: String, onRetry: () -> Unit) {
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(message, color = Color.White)
-            Spacer(Modifier.height(12.dp))
-            Button(onClick = onRetry) { Text("Retry") }
+internal fun PageError(
+    message: String,
+    onRetry: () -> Unit,
+    isRetrying: Boolean = false,
+    inWorkspace: Boolean = false
+) {
+    val systemDark = isSystemInDarkTheme()
+    val darkCard = !inWorkspace || systemDark
+    val workspaceColors = readerWorkspaceColors()
+    val titleColor = if (inWorkspace) workspaceColors.content else Color(0xFFF0F1F3)
+    val detail = message.takeUnless {
+        it == "Couldn't display this page" || it == "Couldn't load this page"
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        // Landscape and small workspace page cards need tighter spacing.
+        val compact = maxHeight < 150.dp
+        Box(Modifier.widthIn(max = 304.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            GlassActionSurface(
+                modifier = Modifier.matchParentSize(),
+                shape = RoundedCornerShape(22.dp),
+                elevation = if (inWorkspace) 3.dp else 1.dp,
+                dockBody = true,
+                darkOverride = darkCard
+            )
+            Column(
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 12.dp else 18.dp,
+                    vertical = if (compact) 6.dp else 14.dp
+                ),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "Couldn't display this page",
+                    color = titleColor,
+                    style = MaterialTheme.typography.titleSmall,
+                    textAlign = TextAlign.Center
+                )
+                if (detail != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = detail,
+                        color = titleColor.copy(alpha = 0.79f),
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
+                PageRetryButton(isRetrying = isRetrying, onRetry = onRetry)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PageRetryButton(isRetrying: Boolean, onRetry: () -> Unit) {
+    // Reuse Resume's real Material interaction source, glass surface and
+    // compression/release motion instead of inventing another animation.
+    GlassActionTextButton(
+        onClick = onRetry,
+        enabled = !isRetrying,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.widthIn(min = 106.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isRetrying) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = LocalContentColor.current
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(if (isRetrying) "Retrying…" else "Retry")
         }
     }
 }

@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.comicreader.app.data.comic.DuplicateComicImport
+import com.comicreader.app.data.comic.ComicImportFailure
 import com.comicreader.app.data.repository.ComicRepository
 import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.domain.model.PanelAnalysisProgress
@@ -107,6 +108,12 @@ class LibraryViewModel @Inject constructor(
     private val errorMessage = MutableStateFlow<String?>(null)
     private val _pendingDuplicateImport = MutableStateFlow<DuplicateComicImport?>(null)
     val pendingDuplicateImport = _pendingDuplicateImport.asStateFlow()
+    private val _importFailures = MutableStateFlow<List<ComicImportFailure>>(emptyList())
+    val importFailures = _importFailures.asStateFlow()
+
+    fun dismissImportFailures() {
+        _importFailures.value = emptyList()
+    }
     private var duplicateDecision: CompletableDeferred<Boolean>? = null
 
     private val _sortOption = MutableStateFlow(LibrarySortOption.DATE_ADDED)
@@ -259,14 +266,18 @@ class LibraryViewModel @Inject constructor(
         if (uris.isEmpty() || isImporting.value) return
         isImporting.value = true
         importProgress.value = 0f
+        _importFailures.value = emptyList()
 
         viewModelScope.launch {
+            val failures = mutableListOf<ComicImportFailure>()
             try {
                 repository.importMultiple(
                     uris = uris,
                     onDuplicate = ::awaitDuplicateDecision,
+                    onFailure = { failure -> failures += failure },
                     onProgress = { progress -> importProgress.value = progress }
                 )
+                _importFailures.value = failures.toList()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {

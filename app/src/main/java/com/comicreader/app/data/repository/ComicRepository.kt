@@ -14,6 +14,7 @@ import com.comicreader.app.data.bubble.BubblePageStatus
 import com.comicreader.app.data.cbz.CbzExtractor
 import com.comicreader.app.data.comic.ComicContentManager
 import com.comicreader.app.data.comic.ComicDuplicateDetector
+import com.comicreader.app.data.comic.ComicImportFailure
 import com.comicreader.app.data.comic.DuplicateComicImport
 import com.comicreader.app.data.comic.ComicPageRef
 import com.comicreader.app.data.inference.IdleModelResource
@@ -51,11 +52,46 @@ import java.security.MessageDigest
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
 // Not a detection error: the worker must enqueue a delayed continuation.
-internal class BackgroundAnalysisDeferred(val delaySeconds: Long) : Exception("Background indexing paused for memory pressure")
+internal class BackgroundAnalysisDeferred(val delaySeconds: Long) : Exception("Background indexing temporarily paused")
+
+// Process-local foreground priority. The deadline bounds the pause even if
+// the opening UI disappears without finishing. Existing model work is allowed
+// to finish its current page; the next page/batch yields to the reader.
+internal object ReaderOpeningPriority {
+    private val startupUntil = AtomicLong(0L)
+    private val openingUntil = AtomicLong(0L)
+
+    fun beginStartupGrace() {
+        startupUntil.set(SystemClock.elapsedRealtime() + 2_500L)
+    }
+
+    fun beginOpening(): Long {
+        val deadline = SystemClock.elapsedRealtime() + 12_000L
+        openingUntil.set(deadline)
+        return deadline
+    }
+
+    fun endOpening(deadline: Long) {
+        openingUntil.compareAndSet(deadline, 0L)
+    }
+
+    fun remainingMillis(): Long =
+        (maxOf(startupUntil.get(), openingUntil.get()) - SystemClock.elapsedRealtime())
+            .coerceAtLeast(0L)
+
+    suspend fun awaitForegroundSettled() {
+        while (true) {
+            val remaining = remainingMillis()
+            if (remaining <= 0L) return
+            delay(minOf(remaining, 250L))
+        }
+    }
+}
 
 @Singleton
 class ComicRepository @Inject constructor(
@@ -124,9 +160,18 @@ class ComicRepository @Inject constructor(
         }
     }
 
+    private fun requireBackgroundOpeningBudget() {
+        val foregroundPause = ReaderOpeningPriority.remainingMillis()
+        if (foregroundPause > 0L) {
+            Log.d("AnagnoIndexDiag", "event=foreground_open_deferred remain_ms=$foregroundPause")
+            throw BackgroundAnalysisDeferred((foregroundPause + 999L) / 1000L)
+        }
+    }
+
     // Only accessed under backgroundAnalysisMutex. The detector algorithms,
     // saved page statuses and interactive detection paths are unchanged.
     private fun requireBackgroundMemoryBudget() {
+        requireBackgroundOpeningBudget()
         val now = SystemClock.elapsedRealtime()
         val cooldown = backgroundMemoryPauseUntilMs - now
         if (cooldown > 0L) {
@@ -222,7 +267,8 @@ class ComicRepository @Inject constructor(
         onProgress(0.1f)
         val prepared = content.prepareComic(
             uri = uri,
-            comicCacheKey = cacheKey
+            comicCacheKey = cacheKey,
+            onScanProgress = { progress -> onProgress(0.1f + progress * 0.8f) }
         )
         onProgress(1f)
 
@@ -250,6 +296,9 @@ class ComicRepository @Inject constructor(
     suspend fun importMultiple(
         uris: List<Uri>,
         onDuplicate: suspend (DuplicateComicImport) -> Boolean,
+        onFailure: (ComicImportFailure) -> Unit = { failure ->
+            error("${failure.fileName}: ${failure.reason}")
+        },
         onProgress: (Float) -> Unit = {}
     ): List<Comic> {
         if (uris.isEmpty()) return emptyList()
@@ -261,21 +310,38 @@ class ComicRepository @Inject constructor(
         val imported = mutableListOf<Comic>()
 
         uris.forEachIndexed { index, uri ->
-            val duplicate = withContext(Dispatchers.IO) {
-                detector.findMatch(uri, library)?.let { existing ->
-                    val fileName = runCatching { content.displayName(uri) }.getOrNull()
+            try {
+                val duplicate = withContext(Dispatchers.IO) {
+                    detector.findMatch(uri, library)?.let { existing ->
+                        val fileName = runCatching { content.displayName(uri) }.getOrNull()
+                            ?.takeIf { it.isNotBlank() } ?: "Selected comic"
+                        DuplicateComicImport(fileName, existing, existing.uri == uri.toString())
+                    }
+                }
+                // No file preparation or DB update until the user explicitly agrees.
+                if (duplicate == null || onDuplicate(duplicate)) {
+                    val comic = importComicInternal(uri, createSeparateEntry = true) { fileProgress ->
+                        onProgress((index + fileProgress) / uris.size.toFloat())
+                    }
+                    imported += comic
+                    // This also catches duplicates among the current selection.
+                    library += comic
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // Report this file without aborting a multi-comic selection.
+                val fileName = withContext(Dispatchers.IO) {
+                    runCatching { content.displayName(uri) }.getOrNull()
                         ?.takeIf { it.isNotBlank() } ?: "Selected comic"
-                    DuplicateComicImport(fileName, existing, existing.uri == uri.toString())
                 }
-            }
-            // No file preparation or DB update until the user explicitly agrees.
-            if (duplicate == null || onDuplicate(duplicate)) {
-                val comic = importComicInternal(uri, createSeparateEntry = true) { fileProgress ->
-                    onProgress((index + fileProgress) / uris.size.toFloat())
-                }
-                imported += comic
-                // This also catches duplicates among the current selection.
-                library += comic
+                Log.w("AnaGnoImportCheck", "event=import_rejected", failure)
+                onFailure(
+                    ComicImportFailure(
+                        fileName = fileName,
+                        reason = failure.message ?: "The comic could not be read."
+                    )
+                )
             }
             // Skipping one file does not cancel the rest of the batch.
             onProgress((index + 1) / uris.size.toFloat())
@@ -604,12 +670,13 @@ class ComicRepository @Inject constructor(
         panelDao.observeReviewPages(comicId)
 
     /**
-     * Compare immediate scheduler maintenance with a bounded cover-first gate.
-     * Does not stop, pause or alter WorkManager workers that already exist.
-     * Timeout covers both awaiting the first cover and the short settling delay.
+     * Delay optional startup maintenance until the initial library and an
+     * immediately selected comic have had time to render. Existing workers
+     * yield between pages through the same foreground priority gate.
      */
     fun startStartupIndexResume(deferred: Boolean, firstCoverReady: Deferred<Unit>) {
         if (!startupIndexRequested.compareAndSet(false, true)) return
+        if (deferred) ReaderOpeningPriority.beginStartupGrace()
         val mode = if (deferred) "optimized" else "baseline"
         fun log(event: String, details: String = "") {
             val elapsed = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
@@ -622,9 +689,9 @@ class ComicRepository @Inject constructor(
             } else {
                 val ready = withTimeoutOrNull(1_000L) {
                     firstCoverReady.await()
-                    delay(150L)
                     true
                 } ?: false
+                ReaderOpeningPriority.awaitForegroundSettled()
                 if (ready) "cover_settled" else "timeout"
             }
             log("index_resume_start", "reason=$reason")
@@ -716,6 +783,7 @@ class ComicRepository @Inject constructor(
         detector: () -> BubbleDetector,
         batchSize: Int = if (constrainedBackgroundModelDevice) 6 else 2
     ): Boolean = withContext(Dispatchers.IO) {
+        requireBackgroundOpeningBudget()
         val comic = getComic(comicId) ?: return@withContext false
         val pages = getPageRefs(comic)
         if (pages.isEmpty()) return@withContext false
@@ -799,6 +867,7 @@ class ComicRepository @Inject constructor(
         detector: () -> PanelDetector,
         batchSize: Int = 12
     ): Boolean = withContext(Dispatchers.IO) {
+        requireBackgroundOpeningBudget()
         val comic = getComic(comicId) ?: return@withContext false
         val pages = getPageRefs(comic)
         if (pages.isEmpty()) return@withContext false

@@ -55,9 +55,12 @@ internal fun GlassActionSurface(
     overlayColor: Color = Color.Transparent,
     shape: Shape = RoundedCornerShape(17.dp),
     elevation: Dp = 3.dp,
-    dockBody: Boolean = false
+    dockBody: Boolean = false,
+    darkOverride: Boolean? = null
 ) {
-    val dark = isSystemInDarkTheme()
+    val systemDark = isSystemInDarkTheme()
+    // Immersive reader errors sit on black regardless of the system theme.
+    val dark = darkOverride ?: systemDark
     val neutral = comicReaderDockShade()
     val fill = when {
         accented && !dark -> Brush.linearGradient(

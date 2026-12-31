@@ -7,7 +7,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -63,6 +65,7 @@ internal fun PageCurlZoomOverlay(
     session: PageCurlZoomSession,
     viewportWidth: Int,
     viewportHeight: Int,
+    onSourceMissing: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val page = session.page
@@ -126,7 +129,24 @@ internal fun PageCurlZoomOverlay(
                         val pressed = event.changes.count { it.pressed }
                         if (pressed >= 2) multiTouch = true
                         if (multiTouch) {
-                            // Pinch must never zoom or turn a page.
+                            // The overlay exists only after double tap. Enlarge
+                            // with an outward pinch; never shrink or turn pages.
+                            if (pressed >= 2 && !animating && zoomIn) {
+                                val old = transform
+                                val nextScale = (old.scale * event.calculateZoom().coerceAtLeast(1f))
+                                    .coerceIn(old.scale, 5f)
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                val anchorShift = if (centroid.x.isFinite() && centroid.y.isFinite()) {
+                                    (centroid - center - old.pan) * (1f - nextScale / old.scale)
+                                } else Offset.Zero
+                                transform = CurlZoomTransform(
+                                    nextScale,
+                                    clampPagePan(
+                                        old.pan + event.calculatePan() + anchorShift,
+                                        nextScale, pageWidth, pageHeight, width, height
+                                    )
+                                )
+                            }
                             event.changes.forEach { it.consume() }
                         } else if (pressed == 1) {
                             val delta = event.calculatePan()
@@ -186,7 +206,8 @@ internal fun PageCurlZoomOverlay(
             viewportHeight = viewportHeight,
             zoomScale = { transform.scale },
             panOffset = { transform.pan },
-            modifier = Modifier.matchParentSize()
+            modifier = Modifier.matchParentSize(),
+            onSourceMissing = onSourceMissing
         )
     }
 }

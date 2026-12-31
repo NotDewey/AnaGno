@@ -1,6 +1,7 @@
 package com.comicreader.app.ui.navigation
 
 import android.view.View
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -47,6 +48,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filterNotNull
 import com.comicreader.app.domain.model.Comic
 import com.comicreader.app.data.comic.ComicPageRef
+import com.comicreader.app.data.repository.ReaderOpeningPriority
 
 // Diagnostics are opt-in; only one request can own a session at a time.
 // Elapsed time starts at the accepted click, not physical touch-down.
@@ -114,6 +116,7 @@ internal object OpeningReadAhead {
 // Baseline (diagnostic only) uses the exact V3.13 three-step trajectory.
 private const val FLOW_DURATION_MS = 800
 private const val FLOW_NAVIGATE_AT = .31f
+private const val COLD_OPEN_WINDOW_MS = 8_000L
 private const val FLOW_CENTER_END = .60f
 private const val FLOW_FADE_START = FLOW_CENTER_END
 private const val HANDOFF_FADE_MS = 320
@@ -142,7 +145,11 @@ private fun easedWindow(progress: Float, start: Float, end: Float): Float {
 }
 
 // The timeline belongs to the request/controller, not the Dialog composition.
-internal class OpeningMotion(val continuous: Boolean, session: OpeningSession?) {
+internal class OpeningMotion(
+    val continuous: Boolean,
+    session: OpeningSession?,
+    val navigateAt: Float = FLOW_NAVIGATE_AT
+) {
     val progress = Animatable(0f)
     val fade = Animatable(0f)
     val handoff = OpeningHandoff(session)
@@ -171,6 +178,13 @@ internal class ComicOpeningController(
     private val continuousMotion = diagnosticMode != "baseline"
     private val prepareRefs = true
     private var readAhead: OpeningRefPreparation? = null
+    private var indexPauseToken: Long? = null
+    private var hasAcceptedOpen = false
+
+    private fun releaseForegroundPriority() {
+        indexPauseToken?.let(ReaderOpeningPriority::endOpening)
+        indexPauseToken = null
+    }
     // Navigation can use the preceding haptic instead of dispatching a second one.
     val acceptedHaptic: Boolean get() = optimized && request != null
     fun markNavigationHaptic() { request?.session?.mark("haptic_dispatched") }
@@ -181,11 +195,18 @@ internal class ComicOpeningController(
     fun start(comic: Comic, bounds: Rect?, placeholderKey: MemoryCache.Key?, navigate: () -> Unit) {
         if (request != null) return
         val session = OpeningDiagnostics.begin(comic.id, diagnosticMode)
-        session?.mark("accepted", "placeholder_key=${optimized && placeholderKey != null} bounds=${bounds != null}")
+        val firstColdOpen = !hasAcceptedOpen &&
+            SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime() < COLD_OPEN_WINDOW_MS
+        hasAcceptedOpen = true
+        // Page reference I/O still starts immediately. Only first reader
+        // composition is delayed until the moving cover reaches its center.
+        val navigateAt = if (firstColdOpen) FLOW_CENTER_END else FLOW_NAVIGATE_AT
+        indexPauseToken = ReaderOpeningPriority.beginOpening()
+        session?.mark("accepted", "placeholder_key=${optimized && placeholderKey != null} bounds=${bounds != null} cold=$firstColdOpen navigate_at=$navigateAt")
         lastComic = comic
         request = ComicOpeningRequest(comic, bounds, navigate,
             if (optimized) placeholderKey else null, session,
-            if (optimized) OpeningMotion(continuousMotion, session) else null)
+            if (optimized) OpeningMotion(continuousMotion, session, navigateAt) else null)
         if (optimized) {
             onAccepted()
             session?.mark("haptic_dispatched")
@@ -259,7 +280,7 @@ internal class ComicOpeningController(
                         1f, tween(FLOW_DURATION_MS, easing = LinearEasing)
                     ) {
                         val t = motion.progress.value
-                        if (t >= FLOW_NAVIGATE_AT && navigated !== active) prepare(active)
+                        if (t >= motion.navigateAt && navigated !== active) prepare(active)
                         if (!centerReported && t >= FLOW_CENTER_END) {
                             centerReported = true
                             active.session?.mark("center_complete")
@@ -288,6 +309,7 @@ internal class ComicOpeningController(
         request?.motion?.job?.cancel()
         request?.session?.mark("cancelled")
         OpeningDiagnostics.cancel(request?.session)
+        releaseForegroundPriority()
         request = null
         navigated = null
         dismissedComicId?.let(onDismissAfterNavigation)
@@ -296,6 +318,7 @@ internal class ComicOpeningController(
         if (request !== active) return
         prepare(active)
         active.session?.mark("overlay_finished")
+        releaseForegroundPriority()
         readAhead = null
         request = null
         navigated = null

@@ -231,6 +231,7 @@ fun LibraryScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val duplicateImport by viewModel.pendingDuplicateImport.collectAsState()
+    val importFailures by viewModel.importFailures.collectAsState()
     SideEffect {
         if (state.hasLoadedLibrary) {
             LibraryStartupMetrics.mark("data_composed", "comics=${state.totalLibraryCount}")
@@ -256,9 +257,10 @@ fun LibraryScreen(
     val context = LocalContext.current
     val scrollDiagnosticMode = remember(context) { context.scrollClipModeForLaunch() }
     LaunchedEffect(viewModel) {
-        // Keep the winning startup policy: no prewarm and immediate indexing.
+        // Keep cover prewarm off; defer optional indexing while the first
+        // library frames or an immediate comic opening are being rendered.
         CoverPipelineProbe.recordMode(false)
-        viewModel.startStartupIndexResume(deferred = false)
+        viewModel.startStartupIndexResume(deferred = true)
     }
     val layoutPrefs = remember(context) {
         context.getSharedPreferences("anagno_library_layout", android.content.Context.MODE_PRIVATE)
@@ -487,6 +489,44 @@ fun LibraryScreen(
             dismissButton = {
                 TextButton(onClick = { viewModel.resolveDuplicateImport(duplicate, false) }) {
                     Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (importFailures.isNotEmpty()) {
+        val dark = isSystemInDarkTheme()
+        AlertDialog(
+            onDismissRequest = viewModel::dismissImportFailures,
+            title = {
+                Text(
+                    if (importFailures.size == 1) "Couldn't import this comic"
+                    else "Couldn't import ${importFailures.size} comics"
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("These files were left out of your library. Check or replace them and try again.")
+                    importFailures.forEach { failure ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(failure.fileName, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                failure.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = if (dark) Color(0xFF292A2D) else Color(0xFFF0F1F3),
+            confirmButton = {
+                GlassActionTextButton(onClick = viewModel::dismissImportFailures) {
+                    Text("Done")
                 }
             }
         )
@@ -744,7 +784,7 @@ fun LibraryScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    text = "Importing ${((state.importProgress ?: 0f) * 100).toInt()}%",
+                    text = "Checking & importing ${((state.importProgress ?: 0f) * 100).toInt()}%",
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                 )

@@ -446,6 +446,13 @@ private fun ReaderWorkspaceCarousel(
         )
     }
 
+    var externalTargetImageFailed by remember(externalTargetPage) {
+        mutableStateOf(false)
+    }
+    val externalTargetLoadFailed = externalTargetPage?.let {
+        pages.getOrNull(it)?.errorMessage != null
+    } == true
+
     /*
      * Re-center the carousel when controls open or when a scrubber/bookmark
      * changes the current page outside this free-scroll workspace.
@@ -491,8 +498,8 @@ private fun ReaderWorkspaceCarousel(
 
         lastMagnetizedPage =
             -1
-        externalTargetImageReady =
-            false
+        // Readiness is already reset by remember(externalTargetPage).
+        // Resetting here can erase a success callback from an existing card.
         focusedPageIndex =
             target
 
@@ -505,12 +512,14 @@ private fun ReaderWorkspaceCarousel(
      * Remove the preview only after:
      *
      * - the target card is centered
-     * - its image has successfully rendered
+     * - its image has rendered OR a terminal page failure can be displayed
      * - one complete Compose frame has presented that result
      */
     LaunchedEffect(
         externalTargetPage,
         externalTargetImageReady,
+        externalTargetImageFailed,
+        externalTargetLoadFailed,
         listState
     ) {
         val target =
@@ -521,7 +530,10 @@ private fun ReaderWorkspaceCarousel(
                 }
                 ?: return@LaunchedEffect
 
-        if (!externalTargetImageReady) {
+        if (!externalTargetImageReady &&
+            !externalTargetImageFailed &&
+            !externalTargetLoadFailed
+        ) {
             return@LaunchedEffect
         }
 
@@ -807,6 +819,11 @@ private fun ReaderWorkspaceCarousel(
                                 ready
                         }
                     },
+                    onImageFailed = {
+                        if (index == externalTargetPage) {
+                            externalTargetImageFailed = true
+                        }
+                    },
                     onPageNeeded = {
                         onPageNeeded(
                             index
@@ -933,6 +950,7 @@ private fun ReaderWorkspacePageCard(
     focused: Boolean,
     transitionProgress: Float,
     onImageReadyChanged: (Boolean) -> Unit,
+    onImageFailed: () -> Unit,
     onPageNeeded: () -> Unit,
     onTap: () -> Unit,
     modifier: Modifier = Modifier
@@ -1044,10 +1062,17 @@ private fun ReaderWorkspacePageCard(
         ) {
             when {
                 page.localPath == null -> {
-                    LaunchedEffect(
-                        page.ref.index
-                    ) {
-                        onPageNeeded()
+                    if (page.errorMessage != null) {
+                        PageError(
+                            message = page.errorMessage,
+                            onRetry = onPageNeeded,
+                            isRetrying = page.isRetrying,
+                            inWorkspace = true
+                        )
+                    } else {
+                        LaunchedEffect(page.ref.index) {
+                            onPageNeeded()
+                        }
                     }
                 }
 
@@ -1067,8 +1092,9 @@ private fun ReaderWorkspacePageCard(
                             onPageNeeded,
                         onImageReadyChanged =
                             onImageReadyChanged,
-                        errorTextColor =
-                            workspaceColors.content,
+                        onImageFailed =
+                            onImageFailed,
+                        errorInWorkspace = true,
                         modifier = Modifier
                             .fillMaxSize()
                     )
@@ -1091,7 +1117,6 @@ internal data class ReaderWorkspaceColors(
     val secondaryText: Color,
     val content: Color,
     val previewBackground: Color,
-    val errorSurface: Color,
     val shadowScale: Float
 )
 
@@ -1110,7 +1135,6 @@ internal fun readerWorkspaceColors(): ReaderWorkspaceColors {
                 secondaryText = scheme.onSurfaceVariant,
                 content = scheme.onSurface,
                 previewBackground = scheme.background,
-                errorSurface = Color(0xFF26272A),
                 shadowScale = 0.8f
             )
         } else {
@@ -1122,7 +1146,6 @@ internal fun readerWorkspaceColors(): ReaderWorkspaceColors {
                 secondaryText = Color(0xFF4A4F59),
                 content = Color(0xFF30343B),
                 previewBackground = Color.White,
-                errorSurface = Color.White,
                 shadowScale = 1f
             )
         }

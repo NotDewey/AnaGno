@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -38,6 +39,8 @@ private const val DETAIL_TAG = "AnaGnoZoomDetail"
 private const val DETAIL_MIN_ZOOM = 1.02f
 private const val DETAIL_SETTLE_MS = 100L
 private const val DETAIL_OVERSCAN = 0.15f
+private const val DETAIL_MAX_ATTEMPTS = 5
+private const val DETAIL_RETRY_MS = 250L
 
 // Bound the output allocation to about 24 MB (ARGB_8888) per detail region.
 // Do not put these bitmaps in the normal page cache or preload adjacent pages.
@@ -80,10 +83,12 @@ internal fun AdaptiveZoomDetail(
     viewportHeight: Int,
     zoomScale: () -> Float,
     panOffset: () -> Offset,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSourceMissing: () -> Unit = {}
 ) {
     val currentScale by rememberUpdatedState(zoomScale)
     val currentPan by rememberUpdatedState(panOffset)
+    val currentOnSourceMissing by rememberUpdatedState(onSourceMissing)
     var detail by remember(pageIndex, loadedPath, viewportWidth, viewportHeight) {
         mutableStateOf<DetailTile?>(null)
     }
@@ -93,71 +98,72 @@ internal fun AdaptiveZoomDetail(
 
         // Metadata is read only on the first actual zoom, not at normal scale.
         var source: SourceSize? = null
-        var unavailable = false
         snapshotFlow { ZoomTransform(currentScale(), currentPan()) }
             .collectLatest { transform ->
                 if (transform.scale <= DETAIL_MIN_ZOOM) {
-                    // Drop the strong reference immediately on zoom-out.
                     detail = null
-                    // Permit a fresh attempt on the next zoom gesture if a
-                    // previous request failed (e.g. a transient file eviction).
-                    unavailable = false
                     return@collectLatest
                 }
-                if (unavailable) return@collectLatest
 
                 // A rapidly changing pinch/pan stays on the fast base layer.
-                // A settled transform requests detail; obsolete work cannot
-                // publish over a newer transform or a different page.
+                // collectLatest cancels obsolete retry/decode work on movement.
                 delay(DETAIL_SETTLE_MS)
+                repeat(DETAIL_MAX_ATTEMPTS) { attempt ->
+                    val dimensions = source ?: withContext(Dispatchers.IO) {
+                        readSourceSize(loadedPath)
+                    }?.also { source = it }
 
-                val dimensions = source ?: withContext(Dispatchers.IO) {
-                    readSourceSize(loadedPath)
-                }?.also { source = it }
-                if (dimensions == null) {
-                    unavailable = true
-                    Log.d(DETAIL_TAG, "page=$pageIndex detail unavailable: source metadata")
-                    return@collectLatest
-                }
+                    if (dimensions != null) {
+                        val request = detailRequest(
+                            dimensions, viewportWidth, viewportHeight, transform
+                        ) ?: return@collectLatest
+                        val previous = detail
+                        if (previous != null &&
+                            previous.sample <= request.sample &&
+                            previous.region.contains(request.visible)
+                        ) {
+                            return@collectLatest
+                        }
 
-                val request = detailRequest(
-                    dimensions, viewportWidth, viewportHeight, transform
-                ) ?: return@collectLatest
-
-                val previous = detail
-                if (previous != null &&
-                    previous.sample <= request.sample &&
-                    previous.region.contains(request.visible)
-                ) {
-                    // Existing overscan already covers this viewport at an
-                    // adequate resolution. Avoid another disk read/decode.
-                    return@collectLatest
-                }
-
-                val next = withContext(Dispatchers.IO) {
-                    detailDecodeMutex.withLock {
-                        decodeDetail(loadedPath, dimensions, request)
+                        val next = withContext(Dispatchers.IO) {
+                            detailDecodeMutex.withLock {
+                                decodeDetail(loadedPath, dimensions, request)
+                            }
+                        }
+                        if (next != null) {
+                            detail = next
+                            Log.d(
+                                DETAIL_TAG,
+                                "page=$pageIndex source=${dimensions.width}x${dimensions.height} " +
+                                    "region=${next.region.width()}x${next.region.height()} " +
+                                    "decoded=${next.image.width}x${next.image.height} " +
+                                    "sample=${next.sample} zoom=${transform.scale} attempt=${attempt + 1}"
+                            )
+                            return@collectLatest
+                        }
                     }
-                }
 
-                // If a file disappears from the extraction cache or a format
-                // cannot be region-decoded, the original page stays visible.
-                if (next != null) {
-                    detail = next
+                    // A page bitmap can remain in memory even after its original
+                    // extraction was evicted. Ask the reader to restore only a
+                    // missing file, using its existing integrity-checked loader.
+                    // Keep the base image (and any valid detail) visible.
+                    source = null
+                    val missing = withContext(Dispatchers.IO) {
+                        !File(loadedPath).isFile
+                    }
+                    if (missing && attempt < DETAIL_MAX_ATTEMPTS - 1) {
+                        currentOnSourceMissing()
+                    }
                     Log.d(
                         DETAIL_TAG,
-                        "page=$pageIndex source=${dimensions.width}x${dimensions.height} " +
-                            "region=${next.region.width()}x${next.region.height()} " +
-                            "decoded=${next.image.width}x${next.image.height} " +
-                            "sample=${next.sample} zoom=${transform.scale}"
+                        "page=$pageIndex detail_retry attempt=${attempt + 1} missing=$missing " +
+                            "stage=${if (dimensions == null) "metadata" else "region"}"
                     )
-                } else {
-                    // Avoid retrying a failing region decoder on every pan.
-                    // The next zoom session can attempt a fresh decode.
-                    unavailable = true
-                    source = null
-                    Log.d(DETAIL_TAG, "page=$pageIndex detail unavailable: region decode")
+                    if (attempt < DETAIL_MAX_ATTEMPTS - 1) {
+                        delay(DETAIL_RETRY_MS * (1L shl attempt))
+                    }
                 }
+                // Do not blacklist a page: another settled transform can retry.
             }
     }
 

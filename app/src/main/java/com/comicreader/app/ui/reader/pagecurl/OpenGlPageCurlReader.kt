@@ -475,6 +475,7 @@ fun OpenGlPageCurlReader(
                 session = session,
                 viewportWidth = requestedWidth,
                 viewportHeight = requestedHeight,
+                onSourceMissing = { latestOnPageNeeded(session.page.token) },
                 onDismiss = { zoomSession = null }
             )
         }

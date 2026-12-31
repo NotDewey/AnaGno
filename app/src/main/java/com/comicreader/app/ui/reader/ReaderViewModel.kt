@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import com.comicreader.app.data.comic.ComicPageRef
 import com.comicreader.app.data.bubble.BubbleDetector
@@ -24,6 +25,7 @@ import com.comicreader.app.ui.navigation.OpeningReadAhead
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,7 +51,8 @@ data class PageNavigationRequest(
 data class ReaderPage(
     val ref: ComicPageRef,
     val localPath: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isRetrying: Boolean = false
 )
 
 data class ReaderUiState(
@@ -149,7 +152,15 @@ class ReaderViewModel @Inject constructor(
         val page = state.pages.getOrNull(index) ?: return
         if (page.localPath?.let { File(it).isFile } == true) return
         if (pageLoadJobs[index]?.isActive == true) return
+        if (page.localPath != null) {
+            Log.d(
+                "AnaGnoPageDiag",
+                "event=known_path_missing page=${index + 1} format=${page.ref.format}"
+            )
+        }
 
+        val retrying = page.errorMessage != null
+        val retryStartedAt = SystemClock.elapsedRealtime()
         val startupDependency = initialPageLoad.takeIf { index != state.currentPage }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -161,12 +172,19 @@ class ReaderViewModel @Inject constructor(
                         page.ref
                     )
 
+                Log.d(
+                    "AnaGnoPageDiag",
+                    "event=page_load_ready page=${index + 1} format=${page.ref.format} " +
+                        "file=${File(path).name}"
+                )
                 updatePage(index) {
                     it.copy(
                         localPath =
                             path,
                         errorMessage =
-                            null
+                            null,
+                        isRetrying =
+                            false
                     )
                 }
             } catch (cancelled: CancellationException) {
@@ -176,6 +194,17 @@ class ReaderViewModel @Inject constructor(
                  */
                 throw cancelled
             } catch (error: Exception) {
+                Log.w(
+                    "AnaGnoPageDiag",
+                    "event=page_load_error page=${index + 1} format=${page.ref.format}",
+                    error
+                )
+                if (retrying) {
+                    // A failed re-read can finish in one frame. Keep the retry
+                    // indicator visible briefly so it doesn't look like a dead tap.
+                    val remaining = 500L - (SystemClock.elapsedRealtime() - retryStartedAt)
+                    if (remaining > 0L) delay(remaining)
+                }
                 updatePage(index) {
                     it.copy(
                         localPath =
@@ -188,10 +217,19 @@ class ReaderViewModel @Inject constructor(
             } finally {
                 if (pageLoadJobs[index] === coroutineContext[Job]) {
                     pageLoadJobs.remove(index)
+                    if (retrying && _uiState.value.pages.getOrNull(index)?.isRetrying == true) {
+                        updatePage(index) { it.copy(isRetrying = false) }
+                    }
                 }
             }
         }
         pageLoadJobs[index] = job
+        if (retrying) {
+            // Preserve the previous error until the new result arrives. Clearing
+            // it would also re-trigger the workspace's automatic load effect.
+            updatePage(index) { it.copy(isRetrying = true) }
+            Log.d("AnaGnoPageDiag", "event=page_retry_started page=${index + 1} format=${page.ref.format}")
+        }
         job.start()
     }
 
@@ -1092,7 +1130,12 @@ class ReaderViewModel @Inject constructor(
     }
 
     private fun cancelPageLoadsExcept(indices: Set<Int>) {
-        pageLoadJobs.filterKeys { it !in indices }.values.forEach(Job::cancel)
+        pageLoadJobs.filterKeys { it !in indices }.forEach { (index, job) ->
+            job.cancel()
+            if (_uiState.value.pages.getOrNull(index)?.isRetrying == true) {
+                updatePage(index) { it.copy(isRetrying = false) }
+            }
+        }
     }
 
     private fun newDefaultPanel(comicId: Long, pageIndex: Int): Panel = Panel(

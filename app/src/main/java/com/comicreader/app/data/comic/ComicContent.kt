@@ -15,6 +15,11 @@ data class ComicImportResult(
     val pageCount: Int
 )
 
+data class ComicImportFailure(
+    val fileName: String,
+    val reason: String
+)
+
 data class ComicPageRef(
     val index: Int,
     val format: ComicFormat,
@@ -28,9 +33,13 @@ class ComicContentManager(
     private val cbrExtractor = CbrExtractor(context)
     private val pdfExtractor = PdfExtractor(context)
 
-    suspend fun prepareComic(uri: Uri, comicCacheKey: String): ComicImportResult =
+    suspend fun prepareComic(
+        uri: Uri,
+        comicCacheKey: String,
+        onScanProgress: (Float) -> Unit = {}
+    ): ComicImportResult =
         when (detectFormat(uri)) {
-            ComicFormat.CBZ -> cbzExtractor.prepareComic(uri, comicCacheKey)
+            ComicFormat.CBZ -> cbzExtractor.prepareComic(uri, comicCacheKey, onScanProgress)
             ComicFormat.CBR -> cbrExtractor.prepareComic(uri, comicCacheKey)
             ComicFormat.PDF -> pdfExtractor.prepareComic(uri, comicCacheKey)
         }
